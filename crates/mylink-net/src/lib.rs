@@ -37,6 +37,8 @@ pub struct DiscoveredPeer {
 
 /// Active authenticated bidirectional framing stream over QUIC.
 pub struct WireChannel {
+    /// Keeps the client UDP endpoint alive for the duration of the session.
+    pub _endpoint: Option<Endpoint>,
     pub conn: Connection,
     pub send: SendStream,
     pub recv: RecvStream,
@@ -108,9 +110,10 @@ fn ring_provider() -> Arc<rustls::crypto::CryptoProvider> {
 
 fn build_transport_config() -> Arc<TransportConfig> {
     let mut transport = TransportConfig::default();
-    transport.keep_alive_interval(Some(Duration::from_millis(500)));
+    // 1s QUIC keep-alive + 10s idle timeout avoids false disconnects during macOS Wi-Fi/AWDL scans.
+    transport.keep_alive_interval(Some(Duration::from_secs(1)));
     transport
-        .max_idle_timeout(Some(Duration::from_millis(2500).try_into().unwrap()));
+        .max_idle_timeout(Some(Duration::from_secs(10).try_into().unwrap()));
     transport.datagram_receive_buffer_size(Some(64 * 1024));
     transport.datagram_send_buffer_size(64 * 1024);
     Arc::new(transport)
@@ -295,6 +298,7 @@ pub async fn accept_host(
 
                 info!("authenticated host '{device_name}' from {remote}");
                 return Ok(WireChannel {
+                    _endpoint: None,
                     conn,
                     send,
                     recv,
@@ -384,6 +388,7 @@ pub async fn connect_to_receiver(addr: SocketAddr, secret: &str) -> Result<WireC
                 displays.len()
             );
             Ok(WireChannel {
+                _endpoint: Some(endpoint),
                 conn,
                 send,
                 recv,
@@ -533,5 +538,83 @@ mod tests {
         assert_eq!(r1, enter);
         assert_eq!(r2, key);
         assert_eq!(rd1, dgram);
+    }
+
+    #[tokio::test]
+    async fn concurrent_datagrams_and_reliable_frames_never_corrupt_stream() {
+        let (endpoint, cert_sha256) = bind_receiver_endpoint(0).unwrap();
+        let addr: SocketAddr = ([127, 0, 0, 1], endpoint.local_addr().unwrap().port()).into();
+
+        let server = tokio::spawn({
+            let endpoint = endpoint.clone();
+            async move {
+                let mut ch = accept_host(&endpoint, &cert_sha256, "999888", vec![])
+                    .await
+                    .unwrap();
+                let conn_dg = ch.conn.clone();
+                let dg_task = tokio::spawn(async move {
+                    let mut count = 0usize;
+                    while let Ok(b) = conn_dg.read_datagram().await {
+                        if PointerDatagram::decode(&b).is_some() {
+                            count += 1;
+                        }
+                    }
+                    count
+                });
+
+                let mut reliable_count = 0usize;
+                for expected in 1..=200u64 {
+                    let msg = read_frame(&mut ch.recv).await.unwrap();
+                    match msg {
+                        WireMessage::Ping { seq } => {
+                            assert_eq!(seq, expected);
+                            write_frame(&mut ch.send, &WireMessage::Pong { seq })
+                                .await
+                                .unwrap();
+                            reliable_count += 1;
+                        }
+                        other => panic!("unexpected msg: {other:?}"),
+                    }
+                }
+                dg_task.abort();
+                reliable_count
+            }
+        });
+
+        let client = connect_to_receiver(addr, "999888").await.unwrap();
+        let conn_dg = client.conn.clone();
+        let dg_sender = tokio::spawn(async move {
+            for seq in 1..=500u64 {
+                let dg = PointerDatagram {
+                    epoch: 1,
+                    seq,
+                    x: seq as f32,
+                    y: seq as f32,
+                    dx: 1.0,
+                    dy: 1.0,
+                };
+                let _ = conn_dg.send_datagram(dg.encode().to_vec().into());
+                if seq % 20 == 0 {
+                    tokio::task::yield_now().await;
+                }
+            }
+        });
+
+        let mut recv = client.recv;
+        let mut send = client.send;
+        let reader = tokio::spawn(async move {
+            for expected in 1..=200u64 {
+                let msg = read_frame(&mut recv).await.unwrap();
+                assert_eq!(msg, WireMessage::Pong { seq: expected });
+            }
+        });
+        for seq in 1..=200u64 {
+            write_frame(&mut send, &WireMessage::Ping { seq })
+                .await
+                .unwrap();
+        }
+        dg_sender.await.unwrap();
+        reader.await.unwrap();
+        assert_eq!(server.await.unwrap(), 200);
     }
 }
