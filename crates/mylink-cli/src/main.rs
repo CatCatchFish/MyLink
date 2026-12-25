@@ -104,7 +104,7 @@ impl From<KeymapArg> for KeyMapPreset {
     }
 }
 
-#[tokio::main]
+#[tokio::main(worker_threads = 2)]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
     let log_name = match &cli.command {
@@ -138,7 +138,15 @@ async fn main() -> Result<()> {
             }
             #[cfg(not(windows))]
             {
-                let _ = (pin, peer, edge, keymap, speed, scroll_speed, edge_resistance);
+                let _ = (
+                    pin,
+                    peer,
+                    edge,
+                    keymap,
+                    speed,
+                    scroll_speed,
+                    edge_resistance,
+                );
                 anyhow::bail!("`mylink host` is only supported on Windows in this MVP.");
             }
         }
@@ -218,12 +226,12 @@ async fn run_windows_host(
     scroll_speed: f64,
     edge_resistance: f64,
 ) -> Result<()> {
-    use std::sync::{Arc, Mutex, OnceLock};
     use mylink_core::DesktopGeometry;
     use mylink_input::HostCapture;
     use mylink_input::windows::{WinHostCapture, enumerate_displays};
     use mylink_protocol::{PointerDatagram, WireMessage};
     use mylink_router::{HostRouter, RouterConfig, RouterOutput};
+    use std::sync::{Arc, Mutex, OnceLock};
     use tokio::sync::{Notify, mpsc};
 
     #[derive(Clone, Copy, Debug)]
@@ -264,7 +272,14 @@ async fn run_windows_host(
 
     let router_cb = router.clone();
     let capture_cb = capture_slot.clone();
-    let wire_tx_cb = wire_tx.clone();
+    // Never block the OS hook or silently lose a key release under backpressure.
+    let overflow = Arc::new(Notify::new());
+    let overflow_cb = overflow.clone();
+    let queue_input = move |msg| {
+        if wire_tx.try_send(msg).is_err() {
+            overflow_cb.notify_one();
+        }
+    };
     let pointer_box_cb = pointer_box.clone();
     let pointer_notify_cb = pointer_notify.clone();
 
@@ -304,21 +319,18 @@ async fn run_windows_host(
                                     dx,
                                     dy,
                                 });
+                                pointer_notify_cb.notify_one();
                             }
                         }
                     }
-                    pointer_notify_cb.notify_one();
                 }
                 RouterOutput::Send(msg) => {
                     // Before any button/scroll/leave event, snapshot any coalesced pointer
                     // position into the reliable stream so clicks land on the exact pixel.
-                    if matches!(
-                        msg,
-                        WireMessage::Button { .. } | WireMessage::Scroll { .. }
-                    ) {
+                    if matches!(msg, WireMessage::Button { .. } | WireMessage::Scroll { .. }) {
                         if let Ok(mut slot) = pointer_box_cb.lock() {
                             if let Some(p) = slot.take() {
-                                let _ = wire_tx_cb.try_send(WireMessage::PointerMove {
+                                queue_input(WireMessage::PointerMove {
                                     epoch: p.epoch,
                                     x: p.x,
                                     y: p.y,
@@ -328,7 +340,7 @@ async fn run_windows_host(
                             }
                         }
                     }
-                    let _ = wire_tx_cb.try_send(msg);
+                    queue_input(msg);
                 }
                 RouterOutput::FocusChanged { remote, epoch } => {
                     if remote {
@@ -420,7 +432,7 @@ async fn run_windows_host(
 
         // Split the QUIC connection into dedicated, non-cancelling full-duplex tasks!
         // IMPORTANT: `read_frame` and `write_frame` are NOT cancel-safe, so they must
-        // NEVER be polled directly inside `tokio::select!` alongside other fast arms.
+        // only be cancelled when tearing down the whole session.
         let mylink_net::WireChannel {
             _endpoint,
             conn,
@@ -485,8 +497,7 @@ async fn run_windows_host(
                         dy: p.dy as f32,
                     };
                     if let Err(e) = dgram_conn.send_datagram(dgram.encode().to_vec().into()) {
-                        let _ = dgram_disc
-                            .try_send(format!("Pointer datagram send failed: {e:#}"));
+                        let _ = dgram_disc.try_send(format!("Pointer datagram send failed: {e:#}"));
                         break;
                     }
                     last_sent = tokio::time::Instant::now();
@@ -495,13 +506,14 @@ async fn run_windows_host(
         });
 
         // Task 3: Heartbeat & transport telemetry supervisor.
-        // Rely primarily on QUIC native keep-alive (1s) / idle-timeout (10s) and conn.closed();
+        // Rely primarily on QUIC native keep-alive (4s) / idle-timeout (10s) and conn.closed();
         // application Ping/Pong measures RTT and only force-closes after 15s of total silence.
         let hb_pong = last_pong_ms.clone();
         let hb_disc = disc_tx.clone();
         let hb_conn = conn.clone();
         let hb_task = tokio::spawn(async move {
             let mut interval = tokio::time::interval(Duration::from_secs(2));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             let mut ping_seq = 0u64;
             loop {
                 interval.tick().await;
@@ -538,17 +550,25 @@ async fn run_windows_host(
             let _ = close_disc.try_send(format!("QUIC connection closed: {err}"));
         });
 
-        // Dedicated reliable stream writer on the main loop (never cancelled mid-write!).
+        // Prioritize disconnects and heartbeats even during a burst of input.
         let disconnect_reason: String = loop {
             let next_msg = tokio::select! {
                 biased;
                 Some(reason) = disc_rx.recv() => break reason,
-                Some(msg) = wire_rx.recv() => msg,
+                _ = overflow.notified() => break "Input queue saturated".into(),
                 Some(ping) = ping_rx.recv() => ping,
+                Some(msg) = wire_rx.recv() => msg,
             };
-            // IMPORTANT: write_frame runs OUTSIDE tokio::select! so it is never cancelled mid-frame.
-            if let Err(e) = mylink_net::write_frame(&mut send, &next_msg).await {
-                break format!("Reliable stream write failed: {e:#}");
+            // A blocked write must not prevent the watchdog from reclaiming input.
+            // Cancellation here always tears down the entire stream.
+            tokio::select! {
+                Some(reason) = disc_rx.recv() => break reason,
+                _ = overflow.notified() => break "Input queue saturated".into(),
+                result = mylink_net::write_frame(&mut send, &next_msg) => {
+                    if let Err(e) = result {
+                        break format!("Reliable stream write failed: {e:#}");
+                    }
+                }
             }
         };
 
@@ -565,9 +585,6 @@ async fn run_windows_host(
         hb_task.abort();
         close_task.abort();
         conn.close(0u32.into(), b"session reset");
-        // Allow QUIC endpoint driver to flush the CONNECTION_CLOSE packet before dropping.
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        drop(_endpoint);
 
         // Connection lost: immediately reclaim local Windows control!
         let outputs = {
@@ -580,18 +597,20 @@ async fn run_windows_host(
                 let _ = capture.set_mode(mode, warp_to);
             }
         }
+        // Keep the endpoint alive to flush CONNECTION_CLOSE without delaying focus recovery.
         warn!("Reclaimed local Windows focus. Retrying in 2s...");
         tokio::time::sleep(Duration::from_secs(2)).await;
+        drop(_endpoint);
     }
 }
 
 #[cfg(target_os = "macos")]
 async fn run_macos_receiver(port: u16, pin: Option<String>, natural_scroll: bool) -> Result<()> {
-    use std::collections::VecDeque;
-    use std::sync::{Arc, Condvar, Mutex};
     use mylink_input::macos::{MacInjector, enumerate_displays, is_accessibility_trusted};
     use mylink_protocol::WireMessage;
     use rand::Rng;
+    use std::collections::VecDeque;
+    use std::sync::{Arc, Condvar, Mutex};
 
     #[derive(Default)]
     struct InjectorInbox {
@@ -599,10 +618,10 @@ async fn run_macos_receiver(port: u16, pin: Option<String>, natural_scroll: bool
         /// Latest coalesced pointer position (x, y) + accumulated (dx, dy).
         pending_move: Option<(f64, f64, f64, f64)>,
         release_all: bool,
-        shutdown: bool,
     }
 
-    let pin = pin.unwrap_or_else(|| format!("{:06}", rand::thread_rng().gen_range(0..1_000_000u32)));
+    let pin =
+        pin.unwrap_or_else(|| format!("{:06}", rand::thread_rng().gen_range(0..1_000_000u32)));
 
     if !is_accessibility_trusted() {
         warn!("=====================================================================");
@@ -640,24 +659,27 @@ async fn run_macos_receiver(port: u16, pin: Option<String>, natural_scroll: bool
         .name("mylink-mac-inject".into())
         .spawn(move || {
             let (lock, cvar) = &*inbox_worker;
+            let mut discrete_batch = VecDeque::new();
             loop {
-                let (discrete_batch, pending_move, do_release, shutdown) = {
+                let (pending_move, do_release) = {
                     let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
                     while guard.discrete.is_empty()
                         && guard.pending_move.is_none()
                         && !guard.release_all
-                        && !guard.shutdown
                     {
                         guard = cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
                     }
-                    let discrete_batch: Vec<WireMessage> = guard.discrete.drain(..).collect();
+                    std::mem::swap(&mut discrete_batch, &mut guard.discrete);
                     let pending_move = guard.pending_move.take();
                     let do_release = std::mem::take(&mut guard.release_all);
-                    let shutdown = guard.shutdown;
-                    (discrete_batch, pending_move, do_release, shutdown)
+                    (pending_move, do_release)
                 };
 
-                for msg in discrete_batch {
+                // Release the previous session before injecting any new presses.
+                if do_release {
+                    injector.release_all();
+                }
+                for msg in discrete_batch.drain(..) {
                     match msg {
                         WireMessage::FocusEnter { x, y, .. } => injector.focus_enter(x, y),
                         WireMessage::FocusLeave { .. } => injector.release_all(),
@@ -675,12 +697,6 @@ async fn run_macos_receiver(port: u16, pin: Option<String>, natural_scroll: bool
                 if let Some((x, y, dx, dy)) = pending_move {
                     injector.move_pointer(x, y, dx, dy);
                 }
-                if do_release {
-                    injector.release_all();
-                }
-                if shutdown {
-                    break;
-                }
             }
         })?;
 
@@ -691,59 +707,73 @@ async fn run_macos_receiver(port: u16, pin: Option<String>, natural_scroll: bool
     info!("    mylink.exe host --pin {pin}");
     info!("=========================================================");
 
-    struct ActiveSession {
-        conn: mylink_net::QuicConnection,
-        tasks: Vec<tokio::task::JoinHandle<()>>,
-    }
-    impl ActiveSession {
-        fn stop(self, inbox: &Arc<(Mutex<InjectorInbox>, Condvar)>) {
-            for t in self.tasks {
-                t.abort();
-            }
-            self.conn.close(0u32.into(), b"replaced by new session");
-            let (lock, cvar) = &**inbox;
-            if let Ok(mut g) = lock.lock() {
-                g.pending_move = None;
-                g.discrete.clear();
-                g.release_all = true;
-                cvar.notify_one();
-            }
-        }
-    }
-
-    let mut active_session: Option<ActiveSession> = None;
-
-    // Continuously accept incoming connections so a reconnecting Windows Host NEVER
-    // has to wait for an old stale session's QUIC idle timeout to expire!
+    let mut sessions = tokio::task::JoinSet::new();
+    let mut active: Option<mylink_net::QuicConnection> = None;
+    let mut handshakes = tokio::task::JoinSet::new();
+    let mut arrival = 0u64;
+    let mut newest = 0u64;
     loop {
-        let Some(incoming) = endpoint.accept().await else {
-            anyhow::bail!("QUIC receiver endpoint closed");
-        };
-        let current_displays = enumerate_displays()
-            .map(|g| g.displays)
-            .unwrap_or_else(|_| displays.displays.clone());
-
-        let channel = match mylink_net::authenticate_incoming(
-            incoming,
-            &cert_sha256,
-            &pin,
-            current_displays,
-        )
-        .await
-        {
-            Ok(ch) => ch,
-            Err(e) => {
-                warn!("Rejected incoming connection: {e:#}");
+        // Never let an incomplete handshake block a valid reconnect. Bound both
+        // the number and lifetime of outstanding handshakes.
+        let replacement = tokio::select! {
+            biased;
+            done = sessions.join_next(), if !sessions.is_empty() => {
+                if let Some(Err(e)) = done {
+                    warn!("Session task failed: {e}");
+                }
+                None
+            }
+            result = handshakes.join_next(), if !handshakes.is_empty() => {
+                match result {
+                    Some(Ok((id, Ok(Ok(ch))))) if id > newest => {
+                        newest = id;
+                        Some(ch)
+                    }
+                    Some(Ok((_, Ok(Ok(_))))) => continue,
+                    Some(Ok((_, Ok(Err(e))))) => {
+                        warn!("Rejected incoming connection: {e:#}");
+                        continue;
+                    }
+                    _ => {
+                        warn!("Handshake timed out or stopped");
+                        continue;
+                    }
+                }
+            }
+            incoming = endpoint.accept() => {
+                let Some(incoming) = incoming else {
+                    anyhow::bail!("QUIC receiver endpoint closed");
+                };
+                if handshakes.len() >= 4 {
+                    incoming.refuse();
+                    continue;
+                }
+                arrival += 1;
+                let pin = pin.clone();
+                let current = enumerate_displays()
+                    .map(|g| g.displays)
+                    .unwrap_or_else(|_| displays.displays.clone());
+                handshakes.spawn(async move {
+                    let auth = mylink_net::authenticate_incoming(incoming, &cert_sha256, &pin, current);
+                    (arrival, tokio::time::timeout(Duration::from_secs(5), auth).await)
+                });
                 continue;
             }
         };
 
-        // Preempt any previous active session immediately.
-        if let Some(prev) = active_session.take() {
-            info!("Preempting previous host session for newly authenticated host");
-            prev.stop(&inbox);
+        if let Some(old) = active.take() {
+            old.close(0u32.into(), b"session ended");
+            // Wait until no old reader can enqueue input or release new keys.
+            sessions.shutdown().await;
+            let (lock, cvar) = &*inbox;
+            let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+            g.pending_move = None;
+            g.discrete.clear();
+            g.release_all = true;
+            cvar.notify_one();
+            info!("Session ended, queued release of all remote keys/buttons");
         }
-
+        let Some(channel) = replacement else { continue };
         info!("Session active with Windows host '{}'", channel.peer_name);
         let mylink_net::WireChannel {
             conn,
@@ -760,7 +790,7 @@ async fn run_macos_receiver(port: u16, pin: Option<String>, natural_scroll: bool
         let dgram_inbox = inbox.clone();
         let dgram_min_epoch = min_epoch.clone();
         let dgram_last_seq = last_dgram_seq.clone();
-        let dgram_task = tokio::spawn(async move {
+        sessions.spawn(async move {
             loop {
                 match dgram_conn.read_datagram().await {
                     Ok(bytes) => {
@@ -803,7 +833,7 @@ async fn run_macos_receiver(port: u16, pin: Option<String>, natural_scroll: bool
 
         // Task 2: Dedicated reliable stream writer (for Pong / DisplayUpdate).
         let (reply_tx, mut reply_rx) = tokio::sync::mpsc::channel::<WireMessage>(32);
-        let writer_task = tokio::spawn(async move {
+        sessions.spawn(async move {
             while let Some(msg) = reply_rx.recv().await {
                 if let Err(e) = mylink_net::write_frame(&mut send, &msg).await {
                     warn!("Receiver reply write failed: {e:#}");
@@ -815,7 +845,7 @@ async fn run_macos_receiver(port: u16, pin: Option<String>, natural_scroll: bool
         // Task 3: Dedicated reliable stream reader (NEVER cancelled mid-frame!).
         let reader_inbox = inbox.clone();
         let reader_conn = conn.clone();
-        let reader_task = tokio::spawn(async move {
+        sessions.spawn(async move {
             loop {
                 match mylink_net::read_frame(&mut recv).await {
                     Ok(WireMessage::Ping { seq }) => {
@@ -843,6 +873,11 @@ async fn run_macos_receiver(port: u16, pin: Option<String>, natural_scroll: bool
                             if matches!(msg, WireMessage::FocusLeave { .. }) {
                                 g.pending_move = None;
                             }
+                            // Never silently drop key-up events under overload.
+                            if g.discrete.len() >= 1024 {
+                                warn!("Input queue saturated, resetting session");
+                                break;
+                            }
                             g.discrete.push_back(msg);
                             cvar.notify_one();
                         }
@@ -860,19 +895,7 @@ async fn run_macos_receiver(port: u16, pin: Option<String>, natural_scroll: bool
                     }
                 }
             }
-            let (lock, cvar) = &*reader_inbox;
-            if let Ok(mut g) = lock.lock() {
-                g.pending_move = None;
-                g.discrete.clear();
-                g.release_all = true;
-                cvar.notify_one();
-            }
-            info!("Released all remote keys/buttons after host disconnect.");
         });
-
-        active_session = Some(ActiveSession {
-            conn,
-            tasks: vec![dgram_task, writer_task, reader_task],
-        });
+        active = Some(conn);
     }
 }

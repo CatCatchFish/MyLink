@@ -157,8 +157,11 @@ impl Controller for FixedWindow {
 
 fn build_transport_config() -> Arc<TransportConfig> {
     let mut transport = TransportConfig::default();
-    // 1s QUIC native PING keep-alive + 10s idle timeout handles real Wi-Fi/AWDL scans cleanly.
-    transport.keep_alive_interval(Some(Duration::from_secs(1)));
+    // Application heartbeats run every 2s. Use QUIC keepalive only as a fallback.
+    transport.keep_alive_interval(Some(Duration::from_secs(4)));
+    // The protocol uses exactly one bidirectional control stream.
+    transport.max_concurrent_bidi_streams(1u32.into());
+    transport.max_concurrent_uni_streams(0u32.into());
     transport
         .max_idle_timeout(Some(Duration::from_secs(10).try_into().unwrap()));
     // Disable PMTUD probes and UDP GSO segmentation to avoid Windows Wi-Fi / virtual TUN
