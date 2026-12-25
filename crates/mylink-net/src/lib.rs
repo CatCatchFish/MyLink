@@ -17,7 +17,12 @@ use mylink_protocol::{
     MAX_FRAME_LEN, PROTOCOL_VERSION, PointerDatagram, WireMessage, compute_auth_proof,
     decode_payload, encode_frame, verify_auth_proof,
 };
-use quinn::{ClientConfig, Connection, Endpoint, RecvStream, SendStream, ServerConfig, TransportConfig};
+pub use quinn::Connection as QuicConnection;
+use quinn::congestion::{Controller, ControllerFactory};
+use quinn::{
+    ClientConfig, Connection, Endpoint, Incoming, RecvStream, SendStream, ServerConfig,
+    TransportConfig,
+};
 use rustls::DigitallySignedStruct;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
@@ -108,14 +113,63 @@ fn ring_provider() -> Arc<rustls::crypto::CryptoProvider> {
     Arc::new(rustls::crypto::ring::default_provider())
 }
 
+/// Fixed congestion window for LAN interactive input so Wi-Fi packet loss or ECN
+/// bursts never collapse the congestion window into multi-second stalls.
+#[derive(Debug, Default)]
+struct FixedWindowConfig;
+
+impl ControllerFactory for FixedWindowConfig {
+    fn build(
+        self: Arc<Self>,
+        _now: std::time::Instant,
+        _current_mtu: u16,
+    ) -> Box<dyn Controller> {
+        Box::new(FixedWindow)
+    }
+}
+
+#[derive(Clone)]
+struct FixedWindow;
+
+impl Controller for FixedWindow {
+    fn on_congestion_event(
+        &mut self,
+        _now: std::time::Instant,
+        _sent: std::time::Instant,
+        _is_persistent_congestion: bool,
+        _lost_bytes: u64,
+    ) {
+    }
+    fn on_mtu_update(&mut self, _new_mtu: u16) {}
+    fn window(&self) -> u64 {
+        2 * 1024 * 1024
+    }
+    fn initial_window(&self) -> u64 {
+        2 * 1024 * 1024
+    }
+    fn clone_box(&self) -> Box<dyn Controller> {
+        Box::new(self.clone())
+    }
+    fn into_any(self: Box<Self>) -> Box<dyn std::any::Any> {
+        self
+    }
+}
+
 fn build_transport_config() -> Arc<TransportConfig> {
     let mut transport = TransportConfig::default();
-    // 1s QUIC keep-alive + 10s idle timeout avoids false disconnects during macOS Wi-Fi/AWDL scans.
+    // 1s QUIC native PING keep-alive + 10s idle timeout handles real Wi-Fi/AWDL scans cleanly.
     transport.keep_alive_interval(Some(Duration::from_secs(1)));
     transport
         .max_idle_timeout(Some(Duration::from_secs(10).try_into().unwrap()));
+    // Disable PMTUD probes and UDP GSO segmentation to avoid Windows Wi-Fi / virtual TUN
+    // driver stalls (e.g. WSAEHOSTUNREACH 10065 / blackhole MTU drops).
+    transport.mtu_discovery_config(None);
+    transport.enable_segmentation_offload(false);
+    // Keep interactive window steady across transient Wi-Fi packet drops.
+    transport.congestion_controller_factory(Arc::new(FixedWindowConfig));
+    transport.send_window(2 * 1024 * 1024);
     transport.datagram_receive_buffer_size(Some(64 * 1024));
-    transport.datagram_send_buffer_size(64 * 1024);
+    transport.datagram_send_buffer_size(16 * 1024);
     Arc::new(transport)
 }
 
@@ -212,6 +266,84 @@ pub fn bind_receiver_endpoint(port: u16) -> Result<(Endpoint, [u8; 32])> {
     Ok((endpoint, cert_sha256))
 }
 
+/// Authenticates a single accepted QUIC `Incoming` connection from a Windows Host.
+pub async fn authenticate_incoming(
+    incoming: Incoming,
+    cert_sha256: &[u8; 32],
+    secret: &str,
+    local_displays: Vec<DisplayInfo>,
+) -> Result<WireChannel> {
+    let remote = incoming.remote_address();
+    let conn = incoming
+        .await
+        .with_context(|| format!("QUIC handshake from {remote} failed"))?;
+    let (mut send, mut recv) = conn
+        .accept_bi()
+        .await
+        .with_context(|| format!("accept_bi from {remote} failed"))?;
+
+    let hello = tokio::time::timeout(Duration::from_secs(5), read_frame(&mut recv))
+        .await
+        .with_context(|| format!("Hello timeout from {remote}"))??;
+
+    match hello {
+        WireMessage::Hello {
+            version,
+            device_name,
+            role: PeerRole::Host,
+            auth_proof,
+        } => {
+            if version != PROTOCOL_VERSION {
+                let _ = write_frame(
+                    &mut send,
+                    &WireMessage::AuthReject {
+                        reason: format!(
+                            "protocol version mismatch: got {version}, expected {PROTOCOL_VERSION}"
+                        ),
+                    },
+                )
+                .await;
+                bail!("protocol version mismatch from {remote}");
+            }
+            if !verify_auth_proof(secret, cert_sha256, PeerRole::Host, &auth_proof) {
+                warn!("rejected host {device_name} ({remote}): invalid PIN/secret");
+                let _ = write_frame(
+                    &mut send,
+                    &WireMessage::AuthReject {
+                        reason: "invalid PIN / secret".into(),
+                    },
+                )
+                .await;
+                bail!("invalid PIN/secret from {remote}");
+            }
+
+            let local_name = gethostname::gethostname().to_string_lossy().into_owned();
+            let resp_proof = compute_auth_proof(secret, cert_sha256, PeerRole::Receiver);
+            write_frame(
+                &mut send,
+                &WireMessage::Welcome {
+                    version: PROTOCOL_VERSION,
+                    device_name: local_name,
+                    displays: local_displays,
+                    auth_proof: resp_proof,
+                },
+            )
+            .await?;
+
+            info!("authenticated host '{device_name}' from {remote}");
+            Ok(WireChannel {
+                _endpoint: None,
+                conn,
+                send,
+                recv,
+                peer_name: device_name,
+                peer_displays: Vec::new(),
+            })
+        }
+        other => bail!("unexpected first frame from {remote}: {other:?}"),
+    }
+}
+
 /// Accepts and authenticates one Windows Host connection on the macOS Receiver.
 pub async fn accept_host(
     endpoint: &Endpoint,
@@ -223,94 +355,29 @@ pub async fn accept_host(
         let Some(incoming) = endpoint.accept().await else {
             bail!("QUIC receiver endpoint closed");
         };
-        let remote = incoming.remote_address();
-        let conn = match incoming.await {
-            Ok(c) => c,
-            Err(e) => {
-                warn!("incoming QUIC handshake from {remote} failed: {e}");
-                continue;
-            }
-        };
-        let (mut send, mut recv) = match conn.accept_bi().await {
-            Ok(s) => s,
-            Err(e) => {
-                warn!("accept_bi from {remote} failed: {e}");
-                continue;
-            }
-        };
+        match authenticate_incoming(incoming, cert_sha256, secret, local_displays.clone()).await {
+            Ok(ch) => return Ok(ch),
+            Err(e) => warn!("rejected incoming host: {e:#}"),
+        }
+    }
+}
 
-        let hello = match tokio::time::timeout(Duration::from_secs(5), read_frame(&mut recv)).await
-        {
-            Ok(Ok(m)) => m,
-            Ok(Err(e)) => {
-                warn!("invalid Hello from {remote}: {e}");
-                continue;
-            }
-            Err(_) => {
-                warn!("Hello timeout from {remote}");
-                continue;
-            }
-        };
-
-        match hello {
-            WireMessage::Hello {
-                version,
-                device_name,
-                role: PeerRole::Host,
-                auth_proof,
-            } => {
-                if version != PROTOCOL_VERSION {
-                    let _ = write_frame(
-                        &mut send,
-                        &WireMessage::AuthReject {
-                            reason: format!(
-                                "protocol version mismatch: got {version}, expected {PROTOCOL_VERSION}"
-                            ),
-                        },
-                    )
-                    .await;
-                    continue;
-                }
-                if !verify_auth_proof(secret, cert_sha256, PeerRole::Host, &auth_proof) {
-                    warn!("rejected host {device_name} ({remote}): invalid PIN/secret");
-                    let _ = write_frame(
-                        &mut send,
-                        &WireMessage::AuthReject {
-                            reason: "invalid PIN / secret".into(),
-                        },
-                    )
-                    .await;
-                    continue;
-                }
-
-                let local_name = gethostname::gethostname().to_string_lossy().into_owned();
-                let resp_proof = compute_auth_proof(secret, cert_sha256, PeerRole::Receiver);
-                write_frame(
-                    &mut send,
-                    &WireMessage::Welcome {
-                        version: PROTOCOL_VERSION,
-                        device_name: local_name,
-                        displays: local_displays.clone(),
-                        auth_proof: resp_proof,
-                    },
-                )
-                .await?;
-
-                info!("authenticated host '{device_name}' from {remote}");
-                return Ok(WireChannel {
-                    _endpoint: None,
-                    conn,
-                    send,
-                    recv,
-                    peer_name: device_name,
-                    peer_displays: Vec::new(),
-                });
-            }
-            other => {
-                warn!("unexpected first frame from {remote}: {other:?}");
+/// Probes the OS routing table to find the exact local IP reaching `target`,
+/// avoiding multi-homed / virtual TUN adapter source-IP confusion on Windows.
+fn local_bind_addr_for(target: SocketAddr) -> SocketAddr {
+    let probe_bind: SocketAddr = if target.is_ipv6() {
+        ([0u16; 8], 0).into()
+    } else {
+        ([0, 0, 0, 0], 0).into()
+    };
+    if let Ok(sock) = std::net::UdpSocket::bind(probe_bind) {
+        if sock.connect(target).is_ok() {
+            if let Ok(local) = sock.local_addr() {
+                return SocketAddr::new(local.ip(), 0);
             }
         }
     }
+    probe_bind
 }
 
 /// Connects from the Windows Host to a macOS Receiver and performs mutual authentication.
@@ -335,8 +402,9 @@ pub async fn connect_to_receiver(addr: SocketAddr, secret: &str) -> Result<WireC
     let mut client_cfg = ClientConfig::new(Arc::new(quic_crypto));
     client_cfg.transport_config(build_transport_config());
 
-    let mut endpoint = Endpoint::client(([0, 0, 0, 0], 0).into())
-        .context("failed to create QUIC client endpoint")?;
+    let bind_addr = local_bind_addr_for(addr);
+    let mut endpoint = Endpoint::client(bind_addr)
+        .with_context(|| format!("failed to create QUIC client endpoint on {bind_addr}"))?;
     endpoint.set_default_client_config(client_cfg);
 
     let conn = tokio::time::timeout(

@@ -494,32 +494,48 @@ async fn run_windows_host(
             }
         });
 
-        // Task 3: Heartbeat supervisor (1s ping, 6s pong watchdog).
+        // Task 3: Heartbeat & transport telemetry supervisor.
+        // Rely primarily on QUIC native keep-alive (1s) / idle-timeout (10s) and conn.closed();
+        // application Ping/Pong measures RTT and only force-closes after 15s of total silence.
         let hb_pong = last_pong_ms.clone();
         let hb_disc = disc_tx.clone();
+        let hb_conn = conn.clone();
         let hb_task = tokio::spawn(async move {
-            let mut interval = tokio::time::interval(Duration::from_secs(1));
+            let mut interval = tokio::time::interval(Duration::from_secs(2));
             let mut ping_seq = 0u64;
             loop {
                 interval.tick().await;
                 let now_ms = session_start.elapsed().as_millis() as u64;
                 let last_ms = hb_pong.load(std::sync::atomic::Ordering::Acquire);
-                if now_ms > 6_000 && now_ms.saturating_sub(last_ms) > 6_000 {
+                let gap = now_ms.saturating_sub(last_ms);
+                if now_ms > 6_000 && gap > 6_000 {
+                    let st = hb_conn.stats();
+                    warn!(
+                        "Slow Pong ({gap} ms) — QUIC rtt={:?}, lost_pkts={}, tx_dgrams={}, rx_dgrams={}",
+                        hb_conn.rtt(),
+                        st.path.lost_packets,
+                        st.udp_tx.datagrams,
+                        st.udp_rx.datagrams
+                    );
+                }
+                if now_ms > 15_000 && gap > 15_000 {
                     let _ = hb_disc.try_send(format!(
-                        "Heartbeat timeout: no Pong for {} ms",
-                        now_ms.saturating_sub(last_ms)
+                        "Heartbeat timeout: no Pong for {gap} ms (rtt={:?})",
+                        hb_conn.rtt()
                     ));
                     break;
                 }
                 ping_seq += 1;
-                if ping_tx
-                    .try_send(WireMessage::Ping { seq: ping_seq })
-                    .is_err()
-                {
-                    let _ = hb_disc.try_send("Heartbeat queue full".into());
-                    break;
-                }
+                let _ = ping_tx.try_send(WireMessage::Ping { seq: ping_seq });
             }
+        });
+
+        // Task 4: Native QUIC connection closure observer.
+        let close_conn = conn.clone();
+        let close_disc = disc_tx.clone();
+        let close_task = tokio::spawn(async move {
+            let err = close_conn.closed().await;
+            let _ = close_disc.try_send(format!("QUIC connection closed: {err}"));
         });
 
         // Dedicated reliable stream writer on the main loop (never cancelled mid-write!).
@@ -536,11 +552,21 @@ async fn run_windows_host(
             }
         };
 
-        warn!("Session ended: {disconnect_reason}");
+        let st = conn.stats();
+        warn!(
+            "Session ended: {disconnect_reason} (rtt={:?}, lost_pkts={}, tx_dgrams={}, rx_dgrams={})",
+            conn.rtt(),
+            st.path.lost_packets,
+            st.udp_tx.datagrams,
+            st.udp_rx.datagrams
+        );
         recv_task.abort();
         dgram_task.abort();
         hb_task.abort();
+        close_task.abort();
         conn.close(0u32.into(), b"session reset");
+        // Allow QUIC endpoint driver to flush the CONNECTION_CLOSE packet before dropping.
+        tokio::time::sleep(Duration::from_millis(50)).await;
         drop(_endpoint);
 
         // Connection lost: immediately reclaim local Windows control!
@@ -665,13 +691,40 @@ async fn run_macos_receiver(port: u16, pin: Option<String>, natural_scroll: bool
     info!("    mylink.exe host --pin {pin}");
     info!("=========================================================");
 
+    struct ActiveSession {
+        conn: mylink_net::QuicConnection,
+        tasks: Vec<tokio::task::JoinHandle<()>>,
+    }
+    impl ActiveSession {
+        fn stop(self, inbox: &Arc<(Mutex<InjectorInbox>, Condvar)>) {
+            for t in self.tasks {
+                t.abort();
+            }
+            self.conn.close(0u32.into(), b"replaced by new session");
+            let (lock, cvar) = &**inbox;
+            if let Ok(mut g) = lock.lock() {
+                g.pending_move = None;
+                g.discrete.clear();
+                g.release_all = true;
+                cvar.notify_one();
+            }
+        }
+    }
+
+    let mut active_session: Option<ActiveSession> = None;
+
+    // Continuously accept incoming connections so a reconnecting Windows Host NEVER
+    // has to wait for an old stale session's QUIC idle timeout to expire!
     loop {
+        let Some(incoming) = endpoint.accept().await else {
+            anyhow::bail!("QUIC receiver endpoint closed");
+        };
         let current_displays = enumerate_displays()
             .map(|g| g.displays)
             .unwrap_or_else(|_| displays.displays.clone());
 
-        let channel = match mylink_net::accept_host(
-            &endpoint,
+        let channel = match mylink_net::authenticate_incoming(
+            incoming,
             &cert_sha256,
             &pin,
             current_displays,
@@ -680,11 +733,16 @@ async fn run_macos_receiver(port: u16, pin: Option<String>, natural_scroll: bool
         {
             Ok(ch) => ch,
             Err(e) => {
-                warn!("Accept failed: {e:#}");
-                tokio::time::sleep(Duration::from_secs(1)).await;
+                warn!("Rejected incoming connection: {e:#}");
                 continue;
             }
         };
+
+        // Preempt any previous active session immediately.
+        if let Some(prev) = active_session.take() {
+            info!("Preempting previous host session for newly authenticated host");
+            prev.stop(&inbox);
+        }
 
         info!("Session active with Windows host '{}'", channel.peer_name);
         let mylink_net::WireChannel {
@@ -754,56 +812,67 @@ async fn run_macos_receiver(port: u16, pin: Option<String>, natural_scroll: bool
             }
         });
 
-        // Main loop: Dedicated reliable stream reader (NEVER cancelled mid-frame!).
-        loop {
-            match mylink_net::read_frame(&mut recv).await {
-                Ok(WireMessage::Ping { seq }) => {
-                    if reply_tx.try_send(WireMessage::Pong { seq }).is_err() {
-                        warn!("Reply queue full while sending Pong");
+        // Task 3: Dedicated reliable stream reader (NEVER cancelled mid-frame!).
+        let reader_inbox = inbox.clone();
+        let reader_conn = conn.clone();
+        let reader_task = tokio::spawn(async move {
+            loop {
+                match mylink_net::read_frame(&mut recv).await {
+                    Ok(WireMessage::Ping { seq }) => {
+                        if reply_tx.try_send(WireMessage::Pong { seq }).is_err() {
+                            warn!("Reply queue full while sending Pong");
+                            break;
+                        }
+                    }
+                    Ok(msg) => {
+                        match &msg {
+                            WireMessage::FocusEnter { epoch, .. } => {
+                                min_epoch.store(*epoch, std::sync::atomic::Ordering::Release);
+                                last_dgram_seq.store(0, std::sync::atomic::Ordering::Release);
+                            }
+                            WireMessage::FocusLeave { epoch } => {
+                                min_epoch.store(
+                                    epoch.saturating_add(1),
+                                    std::sync::atomic::Ordering::Release,
+                                );
+                            }
+                            _ => {}
+                        }
+                        let (lock, cvar) = &*reader_inbox;
+                        if let Ok(mut g) = lock.lock() {
+                            if matches!(msg, WireMessage::FocusLeave { .. }) {
+                                g.pending_move = None;
+                            }
+                            g.discrete.push_back(msg);
+                            cvar.notify_one();
+                        }
+                    }
+                    Err(e) => {
+                        let st = reader_conn.stats();
+                        warn!(
+                            "Host reliable stream disconnected: {e:#} (rtt={:?}, lost_pkts={}, tx_dgrams={}, rx_dgrams={})",
+                            reader_conn.rtt(),
+                            st.path.lost_packets,
+                            st.udp_tx.datagrams,
+                            st.udp_rx.datagrams
+                        );
                         break;
                     }
                 }
-                Ok(msg) => {
-                    match &msg {
-                        WireMessage::FocusEnter { epoch, .. } => {
-                            min_epoch.store(*epoch, std::sync::atomic::Ordering::Release);
-                            last_dgram_seq.store(0, std::sync::atomic::Ordering::Release);
-                        }
-                        WireMessage::FocusLeave { epoch } => {
-                            min_epoch.store(
-                                epoch.saturating_add(1),
-                                std::sync::atomic::Ordering::Release,
-                            );
-                        }
-                        _ => {}
-                    }
-                    let (lock, cvar) = &*inbox;
-                    if let Ok(mut g) = lock.lock() {
-                        if matches!(msg, WireMessage::FocusLeave { .. }) {
-                            g.pending_move = None;
-                        }
-                        g.discrete.push_back(msg);
-                        cvar.notify_one();
-                    }
-                }
-                Err(e) => {
-                    warn!("Host reliable stream disconnected: {e:#}");
-                    break;
-                }
             }
-        }
+            let (lock, cvar) = &*reader_inbox;
+            if let Ok(mut g) = lock.lock() {
+                g.pending_move = None;
+                g.discrete.clear();
+                g.release_all = true;
+                cvar.notify_one();
+            }
+            info!("Released all remote keys/buttons after host disconnect.");
+        });
 
-        dgram_task.abort();
-        writer_task.abort();
-        conn.close(0u32.into(), b"session ended");
-
-        let (lock, cvar) = &*inbox;
-        if let Ok(mut g) = lock.lock() {
-            g.pending_move = None;
-            g.discrete.clear();
-            g.release_all = true;
-            cvar.notify_one();
-        }
-        info!("Released all remote keys/buttons. Waiting for Windows host to reconnect...");
+        active_session = Some(ActiveSession {
+            conn,
+            tasks: vec![dgram_task, writer_task, reader_task],
+        });
     }
 }
