@@ -64,6 +64,7 @@ const K_CG_MOUSE_EVENT_CLICK_STATE: CGEventField = 1;
 const K_CG_MOUSE_EVENT_BUTTON_NUMBER: CGEventField = 3;
 const K_CG_MOUSE_EVENT_DELTA_X: CGEventField = 4;
 const K_CG_MOUSE_EVENT_DELTA_Y: CGEventField = 5;
+const K_CG_KEYBOARD_EVENT_AUTOREPEAT: CGEventField = 8;
 const K_CG_EVENT_SOURCE_USER_DATA: CGEventField = 42;
 
 // CGScrollEventUnit
@@ -354,9 +355,9 @@ impl MacInjector {
     }
 
     pub fn key(&mut self, code: KeyCode, pressed: bool) {
+        let repeat = pressed && !self.held_keys.insert(code);
         if pressed {
-            let first = self.held_keys.insert(code);
-            if !first && (code.is_modifier() || code == KeyCode::CAPS_LOCK) {
+            if repeat && (code.is_modifier() || code == KeyCode::CAPS_LOCK) {
                 return;
             }
             if code == KeyCode::CAPS_LOCK {
@@ -379,6 +380,8 @@ impl MacInjector {
         unsafe {
             if is_mod {
                 CGEventSetType(ev, K_CG_EVENT_FLAGS_CHANGED);
+            } else {
+                CGEventSetIntegerValueField(ev, K_CG_KEYBOARD_EVENT_AUTOREPEAT, i64::from(repeat));
             }
             CGEventSetFlags(ev, self.current_flags());
             CGEventSetIntegerValueField(ev, K_CG_EVENT_SOURCE_USER_DATA, MYLINK_USER_DATA);

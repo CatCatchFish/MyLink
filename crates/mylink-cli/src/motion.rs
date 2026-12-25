@@ -6,9 +6,15 @@ use tokio::time::{Duration, Instant};
 
 const FRAME: Duration = Duration::from_millis(16);
 
+enum Action {
+    Move(Point),
+    Scroll,
+}
+
 struct Segment {
     epoch: u64,
-    target: Point,
+    action: Action,
+    first_fraction: f64,
     remaining: Point,
     next: Instant,
     steps: u32,
@@ -16,6 +22,7 @@ struct Segment {
 
 pub struct Motion {
     cursor: Point,
+    direction: Point,
     last_packet: Option<Instant>,
     fixed_ms: Option<u64>,
     pending: Option<Segment>,
@@ -25,6 +32,7 @@ impl Motion {
     pub fn new(fixed_ms: Option<u64>) -> Self {
         Self {
             cursor: Point::default(),
+            direction: Point::default(),
             last_packet: None,
             fixed_ms,
             pending: None,
@@ -78,6 +86,7 @@ impl Motion {
             FocusEnter { x, y, .. } => {
                 self.pending = None;
                 self.cursor = Point::new(x, y);
+                self.direction = Point::default();
                 self.last_packet = Some(now);
                 emit(msg);
             }
@@ -93,14 +102,69 @@ impl Motion {
                 mut dx,
                 mut dy,
             } => {
+                if let Some(old) = self.pending.as_ref() {
+                    if matches!(old.action, Action::Scroll) {
+                        self.advance(old.steps, &mut emit);
+                    }
+                }
+                let delta = Point::new(dx, dy);
+                let restart = self.last_packet.is_none_or(|last| {
+                    now.saturating_duration_since(last) > Duration::from_millis(140)
+                }) || dx * self.direction.x + dy * self.direction.y <= 0.;
+                self.direction = delta;
                 if let Some(old) = self.pending.take().filter(|s| s.epoch == epoch) {
                     dx += old.remaining.x;
                     dy += old.remaining.y;
                 }
-                let steps = self.steps(now);
+                let mut steps = self.steps(now);
+                // A tiny correction should settle immediately. Larger moves
+                // respond on arrival, without predicting past the real target.
+                if (x - self.cursor.x).abs().max((y - self.cursor.y).abs()) <= 3. {
+                    steps = 1;
+                }
                 self.pending = Some(Segment {
                     epoch,
-                    target: Point::new(x, y),
+                    action: Action::Move(Point::new(x, y)),
+                    first_fraction: if restart { 0.55 } else { 0.32 },
+                    remaining: Point::new(dx, dy),
+                    next: now,
+                    steps,
+                });
+                self.tick(now, emit);
+            }
+            Scroll {
+                epoch,
+                mut dx,
+                mut dy,
+            } => {
+                // Keep scrolling at the correct cursor location and under the
+                // correct modifiers. Combine only unfinished same-axis motion.
+                if let Some(old) = self.pending.as_ref() {
+                    if matches!(old.action, Action::Scroll)
+                        && old.epoch == epoch
+                        && crate::queue::same_scroll_direction(
+                            (old.remaining.x, old.remaining.y),
+                            (dx, dy),
+                        )
+                    {
+                        dx += old.remaining.x;
+                        dy += old.remaining.y;
+                    } else {
+                        self.advance(old.steps, &mut emit);
+                    }
+                }
+                let amount = dx.abs().max(dy.abs());
+                let steps = if self.fixed_ms == Some(0) || amount < 0.5 {
+                    1
+                } else if amount <= 1. {
+                    3
+                } else {
+                    4
+                };
+                self.pending = Some(Segment {
+                    epoch,
+                    action: Action::Scroll,
+                    first_fraction: 0.5,
                     remaining: Point::new(dx, dy),
                     next: now,
                     steps,
@@ -129,26 +193,36 @@ impl Motion {
 
     fn advance(&mut self, count: u32, emit: &mut impl FnMut(WireMessage)) {
         let s = self.pending.as_mut().unwrap();
-        let fraction = count as f64 / s.steps as f64;
+        let fraction = (count as f64 / s.steps as f64).max(s.first_fraction);
+        s.first_fraction = 0.;
         let dx = s.remaining.x * fraction;
         let dy = s.remaining.y * fraction;
         s.steps -= count;
-        if s.steps == 0 {
-            self.cursor = s.target;
-        } else {
-            self.cursor.x += (s.target.x - self.cursor.x) * fraction;
-            self.cursor.y += (s.target.y - self.cursor.y) * fraction;
-            s.remaining.x -= dx;
-            s.remaining.y -= dy;
-            s.next += FRAME * count;
+        s.remaining.x -= dx;
+        s.remaining.y -= dy;
+        s.next += FRAME * count;
+        match s.action {
+            Action::Move(target) => {
+                if s.steps == 0 {
+                    self.cursor = target;
+                } else {
+                    self.cursor.x += (target.x - self.cursor.x) * fraction;
+                    self.cursor.y += (target.y - self.cursor.y) * fraction;
+                }
+                emit(PointerMove {
+                    epoch: s.epoch,
+                    x: self.cursor.x,
+                    y: self.cursor.y,
+                    dx,
+                    dy,
+                });
+            }
+            Action::Scroll => emit(Scroll {
+                epoch: s.epoch,
+                dx,
+                dy,
+            }),
         }
-        emit(PointerMove {
-            epoch: s.epoch,
-            x: self.cursor.x,
-            y: self.cursor.y,
-            dx,
-            dy,
-        });
         if s.steps == 0 {
             self.pending = None;
         }
@@ -176,7 +250,7 @@ mod tests {
     }
 
     #[test]
-    fn eighty_ms_stream_yields_five_even_steps_per_packet() {
+    fn eighty_ms_stream_keeps_five_steps_and_reaches_each_target() {
         let mut m = Motion::new(None);
         let start = Instant::now();
         m.input(enter(), start, |_| {});
@@ -190,8 +264,17 @@ mod tests {
             assert!(m.deadline().is_none());
         }
         assert_eq!(frames.len(), 500);
+        let mut prev = 0.;
         for (i, event) in frames.into_iter().enumerate() {
-            assert_eq!(event, movement((i + 1) as f64 * 10., 10.));
+            let PointerMove { x, dx, .. } = event else {
+                panic!()
+            };
+            assert!(x > prev && x <= ((i / 5) + 1) as f64 * 50.);
+            assert!((x - prev - dx).abs() < 1e-8);
+            if i % 5 == 4 {
+                assert_eq!(x, ((i / 5) + 1) as f64 * 50.);
+            }
+            prev = x;
         }
     }
 
@@ -208,15 +291,17 @@ mod tests {
             pressed: false,
         };
         m.input(up.clone(), now + FRAME, |e| frames.push(e));
-        assert_eq!(
-            frames,
-            vec![
-                movement(20., 20.),
-                movement(28., 8.),
-                movement(60., 32.),
-                up
-            ]
-        );
+        assert_eq!(frames.len(), 4);
+        assert_eq!(frames[3], up);
+        assert!(matches!(frames[2], PointerMove { x: 60., .. }));
+        let total: f64 = frames
+            .iter()
+            .map(|m| match m {
+                PointerMove { dx, .. } => *dx,
+                _ => 0.,
+            })
+            .sum();
+        assert!((total - 60.).abs() < 1e-8);
         assert!(m.deadline().is_none());
     }
 
@@ -227,7 +312,7 @@ mod tests {
         m.input(movement(100., 100.), now, |_| {});
         let mut frames = Vec::new();
         m.tick(now + Duration::from_secs(1), |e| frames.push(e));
-        assert_eq!(frames, vec![movement(100., 80.)]);
+        assert!(matches!(frames.as_slice(),[PointerMove{x:100.,dx,..}] if (*dx-45.).abs()<1e-8));
         m.input(movement(0., -100.), now + Duration::from_secs(2), |_| {});
         m.input(
             FocusLeave { epoch: 0 },
@@ -249,5 +334,60 @@ mod tests {
             });
             assert!(m.deadline().is_none());
         }
+    }
+
+    #[test]
+    fn immediate_response_to_start_reversal_and_fine_adjustment() {
+        let mut m = Motion::new(Some(64));
+        let t = Instant::now();
+        let mut x = 0.;
+        let mut record = |e| {
+            if let PointerMove { x: pos, .. } = e {
+                x = pos;
+            }
+        };
+        m.input(movement(100., 100.), t, &mut record);
+        assert!(m.cursor.x >= 50.);
+        m.tick(t + FRAME * 4, &mut record);
+        m.input(movement(0., -100.), t + FRAME * 5, &mut record);
+        assert!(m.cursor.x <= 50.);
+        m.tick(t + FRAME * 9, &mut record);
+        m.input(movement(2., 2.), t + FRAME * 10, &mut record);
+        assert_eq!(x, 2.);
+        assert!(m.deadline().is_none());
+    }
+
+    #[test]
+    fn wheel_keeps_total_and_flushes_before_modifiers() {
+        let mut m = Motion::new(Some(64));
+        let t = Instant::now();
+        let wheel = |dy| Scroll {
+            epoch: 1,
+            dx: 0.,
+            dy,
+        };
+        let mut out = Vec::new();
+        m.input(wheel(1.), t, |e| out.push(e));
+        assert_eq!(out, vec![wheel(0.5)]);
+        m.tick(t + FRAME, |e| out.push(e));
+        m.input(wheel(-2.), t + FRAME, |e| out.push(e));
+        let key = Key {
+            epoch: 1,
+            code: mylink_core::KeyCode::LEFT_CTRL,
+            pressed: true,
+        };
+        m.input(key.clone(), t + FRAME, |e| out.push(e));
+        assert_eq!(
+            out,
+            vec![
+                wheel(0.5),
+                wheel(0.25),
+                wheel(0.25),
+                wheel(-1.),
+                wheel(-1.),
+                key
+            ]
+        );
+        assert!(m.deadline().is_none());
     }
 }

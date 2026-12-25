@@ -11,21 +11,26 @@ async fn main() -> Result<()> {
         .context("expected receiver IP:port")?
         .parse()?;
     let pin = std::env::var("MYLINK_PIN")?;
-    for ms in [8u64, 16, 40, 80] {
+    let mut intervals = std::env::args()
+        .skip(2)
+        .map(|arg| arg.parse::<u64>())
+        .collect::<Result<Vec<_>, _>>()?;
+    if intervals.is_empty() {
+        intervals.extend([8, 16, 40, 80]);
+    }
+    for ms in intervals {
+        ensure!((8..=100).contains(&ms), "expected intervals in 8..=100 ms");
         let ch = mylink_net::connect_to_receiver(addr, &pin).await?;
         let (mut reader, mut writer) = ch.split();
-        let mut seq = 0;
 
-        let base = seq;
         let count = 8000 / ms;
         let mut sent = Vec::new();
         let mut received = Vec::new();
         let send = async {
             let mut tick = interval(Duration::from_millis(ms));
             tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
-            for _ in 0..count {
+            for seq in 1..=count {
                 tick.tick().await;
-                seq += 1;
                 sent.push(Instant::now());
                 timeout(Duration::from_secs(2), writer.send_msg(&Ping { seq }))
                     .await
@@ -38,7 +43,7 @@ async fn main() -> Result<()> {
                 let pong = timeout(Duration::from_secs(2), reader.recv_msg())
                     .await
                     .context("no reply for 2s")??;
-                ensure!(pong == Pong { seq: base + n }, "unexpected reply");
+                ensure!(pong == Pong { seq: n }, "unexpected reply");
                 received.push(Instant::now());
             }
             Ok::<(), anyhow::Error>(())

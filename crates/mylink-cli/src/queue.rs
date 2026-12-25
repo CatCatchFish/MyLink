@@ -1,4 +1,4 @@
-//! Single consumer FIFO. Only adjacent moves from the same focus may merge.
+//! Single-consumer FIFO. Merge only compatible, adjacent motion or wheel events.
 use mylink_protocol::WireMessage::{self, *};
 use std::{collections::VecDeque, sync::Mutex};
 use tokio::{
@@ -7,6 +7,11 @@ use tokio::{
 };
 
 const LIMIT: usize = 256;
+
+pub(crate) fn same_scroll_direction(a: (f64, f64), b: (f64, f64)) -> bool {
+    let aligned = |v: f64, w: f64| (v == 0. && w == 0.) || (v > 0. && w > 0.) || (v < 0. && w < 0.);
+    aligned(a.0, b.0) && aligned(a.1, b.1)
+}
 
 #[derive(Default)]
 pub struct InputQueue {
@@ -42,6 +47,22 @@ impl InputQueue {
                 return Ok(());
             }
         }
+        if let (
+            Some(Scroll { epoch, dx, dy }),
+            Scroll {
+                epoch: e,
+                dx: x,
+                dy: y,
+            },
+        ) = (q.back_mut(), &msg)
+        {
+            // Never cancel reversals or combine horizontal with vertical input.
+            if epoch == e && same_scroll_direction((*dx, *dy), (*x, *y)) {
+                *dx += x;
+                *dy += y;
+                return Ok(());
+            }
+        }
         anyhow::ensure!(q.len() < LIMIT, "input queue saturated");
         q.push_back(msg);
         // Also wake a paced consumer when a click/key follows a move.
@@ -66,15 +87,29 @@ impl InputQueue {
     }
 
     // Cancel safe. A deadline only delays a lone move, never a click or key.
+    #[cfg(any(target_os = "macos", test))]
     pub async fn next(&self, deadline: Option<Instant>) -> WireMessage {
+        self.next_for_send(deadline, None).await
+    }
+
+    pub async fn next_for_send(
+        &self,
+        move_due: Option<Instant>,
+        release_due: Option<Instant>,
+    ) -> WireMessage {
         loop {
             let wait_until = {
                 let mut q = self.items.lock().unwrap();
-                let delay = deadline.filter(|t| {
-                    q.len() == 1
-                        && matches!(q.front(), Some(PointerMove { .. }))
-                        && *t > Instant::now()
-                });
+                let delay = match q.front() {
+                    Some(PointerMove { .. }) => move_due,
+                    Some(Key {
+                        pressed: false,
+                        code,
+                        ..
+                    }) if !code.is_modifier() => release_due,
+                    _ => None,
+                }
+                .filter(|t| q.len() == 1 && *t > Instant::now());
                 if delay.is_none() {
                     if let Some(msg) = q.pop_front() {
                         return msg;
@@ -143,5 +178,49 @@ mod tests {
         q.push(movement(2.)).unwrap();
         assert_eq!(q.next(None).await, FocusLeave { epoch: 0 });
         assert_eq!(q.next(None).await, movement(2.));
+    }
+
+    #[tokio::test]
+    async fn later_key_wakes_a_held_release_without_reordering() {
+        let q = InputQueue::default();
+        let up = Key {
+            epoch: 1,
+            code: mylink_core::KeyCode::keyboard(4),
+            pressed: false,
+        };
+        let down = Key {
+            epoch: 1,
+            code: mylink_core::KeyCode::keyboard(5),
+            pressed: true,
+        };
+        q.push(up.clone()).unwrap();
+        let limit = Instant::now() + std::time::Duration::from_secs(2);
+        let waiter = q.next_for_send(None, Some(limit));
+        tokio::pin!(waiter);
+        tokio::select! {
+            biased;
+            _=&mut waiter=>panic!("release used early send"),
+            _=tokio::task::yield_now()=>{}
+        }
+        q.push(down.clone()).unwrap();
+        assert_eq!(
+            tokio::time::timeout(std::time::Duration::from_millis(200), waiter)
+                .await
+                .unwrap(),
+            up
+        );
+        assert_eq!(q.next(None).await, down);
+    }
+
+    #[tokio::test]
+    async fn wheel_merges_only_same_direction_and_epoch() {
+        let q = InputQueue::default();
+        let wheel = |epoch, dy| Scroll { epoch, dx: 0., dy };
+        for m in [wheel(1, 0.25), wheel(1, 0.75), wheel(1, -1.), wheel(2, -2.)] {
+            q.push(m).unwrap();
+        }
+        for m in [wheel(1, 1.), wheel(1, -1.), wheel(2, -2.)] {
+            assert_eq!(q.next(None).await, m);
+        }
     }
 }

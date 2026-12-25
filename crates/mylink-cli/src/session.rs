@@ -47,6 +47,24 @@ pub async fn host(
     result
 }
 
+// One early write after idle, never a train of catch-up packets. If a
+// key-up is alone, reserve that opportunity for the next key-down instead.
+#[cfg(any(windows, test))]
+#[derive(Default)]
+struct Pacer {
+    earliest: Option<Instant>,
+}
+
+#[cfg(any(windows, test))]
+impl Pacer {
+    fn sent(&mut self, now: Instant, period: Duration) -> Instant {
+        let floor = now + period.min(Duration::from_millis(16));
+        let next = self.earliest.map_or(floor, |due| (due + period).max(floor));
+        self.earliest = Some(next);
+        next
+    }
+}
+
 #[cfg(any(windows, test))]
 async fn send_input(
     writer: &mut mylink_net::WireWriter,
@@ -59,11 +77,13 @@ async fn send_input(
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut seq = 0;
     let mut due = None;
+    let mut pacer = Pacer::default();
+    let mut release_due = None;
     loop {
         let msg = tokio::select! {
             biased;
             _ = tick.tick() => { seq += 1; Ping { seq } }
-            msg = queue.next(due) => msg,
+            msg = queue.next_for_send(due,release_due) => msg,
         };
         let ping = matches!(msg, Ping { .. });
         if batch.is_zero() {
@@ -89,7 +109,10 @@ async fn send_input(
             tracing::debug!("TCP {}", writer.tcp_stats());
         }
         if !batch.is_zero() {
-            tokio::time::sleep(batch).await;
+            let now = Instant::now();
+            let next = pacer.sent(now, batch);
+            release_due = Some(now + batch);
+            tokio::time::sleep_until(next).await;
         }
     }
 }
@@ -345,6 +368,77 @@ mod tests {
             e=receiver(server,&rx,LIVENESS)=>panic!("{e:?}"),
             _=run=>(),
             _=tokio::time::sleep(Duration::from_secs(12))=>panic!("stalled"),
+        }
+    }
+
+    #[test]
+    fn idle_credit_is_bounded_and_sustained_rate_is_unchanged() {
+        let period = Duration::from_millis(80);
+        let mut p = Pacer::default();
+        let start = Instant::now();
+        let mut next = p.sent(start, period);
+        assert_eq!(next - start, Duration::from_millis(16));
+        for _ in 0..100 {
+            let due = p.sent(next, period);
+            assert_eq!(due - next, period);
+            next = due;
+        }
+        let idle = next + Duration::from_secs(5);
+        let first = p.sent(idle, period);
+        assert_eq!(first - idle, Duration::from_millis(16));
+        assert_eq!(p.sent(first, period) - first, period);
+    }
+
+    // Uses TLS loopback only. Never installs a hook or posts native events.
+    #[tokio::test]
+    async fn typing_and_wheel_keep_order_across_batches() {
+        use mylink_core::KeyCode;
+        let (client, server) = pair().await;
+        let tx = InputQueue::default();
+        let rx = InputQueue::default();
+        let mut events = vec![FocusEnter {
+            epoch: 1,
+            x: 1.,
+            y: 1.,
+        }];
+        let key = |code, pressed| Key {
+            epoch: 1,
+            code,
+            pressed,
+        };
+        events.push(key(KeyCode::LEFT_SHIFT, true));
+        for n in 4..=15 {
+            events.push(key(KeyCode::keyboard(n), true));
+            events.push(key(KeyCode::keyboard(n), false));
+        }
+        events.push(key(KeyCode::LEFT_SHIFT, false));
+        events.push(Scroll {
+            epoch: 1,
+            dx: 0.,
+            dy: 1.,
+        });
+        events.push(Scroll {
+            epoch: 1,
+            dx: 0.,
+            dy: -1.,
+        });
+        events.push(FocusLeave { epoch: 2 });
+        let send = async {
+            for event in &events {
+                tx.push(event.clone()).unwrap();
+                tokio::time::sleep(Duration::from_millis(11)).await;
+            }
+        };
+        let verify = async {
+            for event in &events {
+                assert_eq!(&rx.next(None).await, event);
+            }
+        };
+        tokio::select! {
+            e=host(client,&tx,Duration::from_millis(80),|_|{})=>panic!("{e:?}"),
+            e=receiver(server,&rx,LIVENESS)=>panic!("{e:?}"),
+            _=async {tokio::join!(send,verify);}=>(),
+            _=tokio::time::sleep(Duration::from_secs(3))=>panic!("stalled"),
         }
     }
 }
