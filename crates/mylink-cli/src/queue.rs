@@ -51,6 +51,11 @@ impl InputQueue {
         Ok(())
     }
 
+    #[cfg(any(windows, test))]
+    pub fn drain_into(&self, batch: &mut Vec<WireMessage>) {
+        batch.extend(self.items.lock().unwrap().drain(..));
+    }
+
     pub fn reset(&self, release: bool) {
         let mut q = self.items.lock().unwrap();
         q.clear();

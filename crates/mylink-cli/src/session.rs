@@ -11,9 +11,10 @@ const WRITE_LIMIT: Duration = Duration::from_secs(3);
 pub async fn host(
     channel: WireChannel,
     queue: &InputQueue,
+    batch: Duration,
     update: impl Fn(mylink_core::DesktopGeometry),
 ) -> Result<()> {
-    let (mut reader, writer) = channel.split();
+    let (mut reader, mut writer) = channel.split();
     // Neither half is cancelled mid-frame unless the entire socket is dropped.
     let receive = async {
         let mut last = 0;
@@ -24,6 +25,7 @@ pub async fn host(
                 .context("no Pong for 12s")??
             {
                 Pong { seq } if seq > last => {
+                    tracing::debug!("Pong seq={seq}");
                     last = seq;
                     deadline = Instant::now() + LIVENESS;
                 }
@@ -34,14 +36,25 @@ pub async fn host(
             }
         }
     };
-    tokio::select! {
+    let result = tokio::select! {
         result = receive => result,
-        result = send_input(writer, queue) => result,
+        result = send_input(&mut writer, queue, batch) => result,
+    };
+    #[cfg(windows)]
+    if result.is_err() {
+        tracing::warn!("Transport at disconnect: {}", writer.tcp_stats());
     }
+    result
 }
 
 #[cfg(any(windows, test))]
-async fn send_input(mut writer: mylink_net::WireWriter, queue: &InputQueue) -> Result<()> {
+async fn send_input(
+    writer: &mut mylink_net::WireWriter,
+    queue: &InputQueue,
+    batch: Duration,
+) -> Result<()> {
+    let mut frames = Vec::new();
+    let mut bytes = Vec::new();
     let mut tick = tokio::time::interval(Duration::from_secs(2));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut seq = 0;
@@ -52,12 +65,32 @@ async fn send_input(mut writer: mylink_net::WireWriter, queue: &InputQueue) -> R
             _ = tick.tick() => { seq += 1; Ping { seq } }
             msg = queue.next(due) => msg,
         };
-        if matches!(msg, PointerMove { .. }) {
-            due = Some(Instant::now() + Duration::from_millis(8));
+        let ping = matches!(msg, Ping { .. });
+        if batch.is_zero() {
+            if matches!(msg, PointerMove { .. }) {
+                due = Some(Instant::now() + Duration::from_millis(8));
+            }
+            timeout(WRITE_LIMIT, writer.send_msg(&msg))
+                .await
+                .context("host write stalled")??;
+        } else {
+            // Pace every write, including discrete events. While waiting, the queue
+            // coalesces adjacent motion but preserves clicks, keys and focus changes.
+            frames.clear();
+            frames.push(msg);
+            queue.drain_into(&mut frames);
+            timeout(WRITE_LIMIT, writer.send_batch(&frames, &mut bytes))
+                .await
+                .context("batch write stalled")??;
         }
-        timeout(WRITE_LIMIT, writer.send_msg(&msg))
-            .await
-            .context("host write stalled")??;
+        if ping {
+            tracing::debug!("Ping flushed seq={seq}");
+            #[cfg(windows)]
+            tracing::debug!("TCP {}", writer.tcp_stats());
+        }
+        if !batch.is_zero() {
+            tokio::time::sleep(batch).await;
+        }
     }
 }
 
@@ -145,7 +178,7 @@ mod tests {
         })
         .unwrap();
         tokio::select! {
-            e=host(client,&tx,|_|{})=>panic!("{e:?}"),
+            e=host(client,&tx,Duration::ZERO,|_|{})=>panic!("{e:?}"),
             e=receiver(server,&rx,LIVENESS)=>assert!(e.unwrap_err().to_string().contains("focus")),
             _=tokio::time::sleep(Duration::from_secs(2))=>panic!("stalled"),
         }
@@ -195,10 +228,123 @@ mod tests {
             assert_eq!(rx.next(None).await, FocusLeave { epoch: 2 });
         };
         tokio::select! {
-            e=host(client,&tx,|_|{})=>panic!("{e:?}"),
+            e=host(client,&tx,Duration::ZERO,|_|{})=>panic!("{e:?}"),
             e=receiver(server,&rx,LIVENESS)=>panic!("{e:?}"),
             _=exercise=>(),
             _=tokio::time::sleep(Duration::from_secs(25))=>panic!("stalled"),
+        }
+    }
+
+    #[tokio::test]
+    async fn batched_input_works_with_original_receiver_frames() {
+        let (client, server) = pair().await;
+        let tx = InputQueue::default();
+        let rx = InputQueue::default();
+        let events = [
+            FocusEnter {
+                epoch: 1,
+                x: 1.,
+                y: 2.,
+            },
+            PointerMove {
+                epoch: 1,
+                x: 3.,
+                y: 2.,
+                dx: 2.,
+                dy: 0.,
+            },
+            Button {
+                epoch: 1,
+                button: mylink_core::MouseButton::Left,
+                pressed: true,
+            },
+            Button {
+                epoch: 1,
+                button: mylink_core::MouseButton::Left,
+                pressed: false,
+            },
+            FocusLeave { epoch: 2 },
+        ];
+        for event in &events {
+            tx.push(event.clone()).unwrap();
+        }
+        let check = async {
+            for event in events {
+                assert_eq!(rx.next(None).await, event);
+            }
+        };
+        tokio::select! {
+            e=host(client,&tx,Duration::from_millis(80),|_|{})=>panic!("{e:?}"),
+            e=receiver(server,&rx,LIVENESS)=>panic!("{e:?}"),
+            _=check=>(),
+            _=tokio::time::sleep(Duration::from_secs(2))=>panic!("stalled"),
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "real-time TLS and pointer scheduling test"]
+    async fn smooth_over_batched_tls() {
+        let (client, server) = pair().await;
+        let tx = InputQueue::default();
+        let rx = InputQueue::default();
+        let (stop, stopped) = tokio::sync::oneshot::channel();
+        let (events, mut output) = tokio::sync::mpsc::unbounded_channel();
+        let worker = crate::motion::Motion::new(Some(64)).run(&rx, stopped, |msg| {
+            events.send((Instant::now(), msg)).unwrap();
+        });
+        let exercise = async {
+            tx.push(FocusEnter {
+                epoch: 1,
+                x: 0.,
+                y: 0.,
+            })
+            .unwrap();
+            assert!(matches!(output.recv().await.unwrap().1, FocusEnter { .. }));
+            let mut timer = tokio::time::interval(Duration::from_millis(4));
+            for i in 1..=1500 {
+                timer.tick().await;
+                tx.push(PointerMove {
+                    epoch: 1,
+                    x: i as f64,
+                    y: 0.,
+                    dx: 1.,
+                    dy: 0.,
+                })
+                .unwrap();
+            }
+            let mut times = Vec::new();
+            let mut prev = 0.;
+            let mut sum = 0.;
+            while prev < 1500. {
+                let (t, PointerMove { x, dx, .. }) = output.recv().await.unwrap() else {
+                    panic!("unexpected event")
+                };
+                assert!(x > prev && x <= 1500.);
+                sum += dx;
+                prev = x;
+                times.push(t);
+            }
+            assert!((sum - 1500f64).abs() < 0.0001);
+            let elapsed = times.last().unwrap().duration_since(times[0]).as_secs_f64();
+            let rate = (times.len() - 1) as f64 / elapsed;
+            eprintln!(
+                "{} output events in {elapsed:.2}s, {rate:.1} Hz",
+                times.len()
+            );
+            assert!(rate > 40.);
+            tx.push(FocusLeave { epoch: 2 }).unwrap();
+            assert_eq!(output.recv().await.unwrap().1, FocusLeave { epoch: 2 });
+            drop(stop);
+        };
+        // Keep the stop sender alive until the exercise completes.
+        let run = async {
+            tokio::join!(worker, exercise);
+        };
+        tokio::select! {
+            e=host(client,&tx,Duration::from_millis(80),|_|{})=>panic!("{e:?}"),
+            e=receiver(server,&rx,LIVENESS)=>panic!("{e:?}"),
+            _=run=>(),
+            _=tokio::time::sleep(Duration::from_secs(12))=>panic!("stalled"),
         }
     }
 }

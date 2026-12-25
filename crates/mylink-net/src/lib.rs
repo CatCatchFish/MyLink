@@ -49,12 +49,72 @@ impl WireReader {
 
 /// Owned write half of an authenticated TLS 1.3 connection.
 pub struct WireWriter {
+    #[cfg(windows)]
+    socket: std::os::windows::io::RawSocket,
     inner: WriteHalf<TlsStream<TcpStream>>,
 }
 
 impl WireWriter {
+    /// Payload-free transport counters for a stalled connection.
+    #[cfg(windows)]
+    pub fn tcp_stats(&self) -> String {
+        use windows_sys::Win32::Networking::WinSock::{TCP_INFO_v0, WSAIoctl, SIO_TCP_INFO};
+        let version = 0u32;
+        let mut info = TCP_INFO_v0::default();
+        let mut size = 0;
+        // SAFETY: the write half keeps this socket alive. Synchronous ioctl,
+        // with stack buffers matching the version and sizes supplied.
+        let rc = unsafe {
+            WSAIoctl(
+                self.socket as usize,
+                SIO_TCP_INFO,
+                (&raw const version).cast(),
+                std::mem::size_of_val(&version) as u32,
+                (&raw mut info).cast(),
+                std::mem::size_of_val(&info) as u32,
+                &mut size,
+                std::ptr::null_mut(),
+                None,
+            )
+        };
+        if rc != 0 {
+            return "tcp_stats=unavailable".into();
+        }
+        format!(
+            "rtt_us={} inflight={} retrans_bytes={} send_window={} out={} in={}",
+            info.RttUs,
+            info.BytesInFlight,
+            info.BytesRetrans,
+            info.SndWnd,
+            info.BytesOut,
+            info.BytesIn
+        )
+    }
+
     pub async fn send_msg(&mut self, msg: &WireMessage) -> Result<()> {
         write_frame(&mut self.inner, msg).await
+    }
+
+    /// One TLS write, preserving the existing frame boundaries and ordering.
+    pub async fn send_batch(
+        &mut self,
+        messages: &[WireMessage],
+        bytes: &mut Vec<u8>,
+    ) -> Result<()> {
+        bytes.clear();
+        let mut small = [0; 128];
+        for msg in messages {
+            if let Some(frame) = mylink_protocol::encode_small_frame(msg, &mut small) {
+                bytes.extend_from_slice(frame);
+            } else {
+                bytes.extend_from_slice(&encode_frame(msg)?);
+            }
+        }
+        self.inner
+            .write_all(bytes)
+            .await
+            .context("TLS batch write failed")?;
+        self.inner.flush().await.context("TLS batch flush failed")
     }
 
     pub async fn shutdown(&mut self) {
@@ -300,9 +360,15 @@ pub async fn authenticate_incoming(
         .with_context(|| format!("TLS handshake timeout from {remote}"))?
         .with_context(|| format!("TLS handshake failed from {remote}"))?;
 
+    #[cfg(windows)]
+    let socket = std::os::windows::io::AsRawSocket::as_raw_socket(tls_stream.get_ref().0);
     let (read_half, write_half) = tokio::io::split(TlsStream::Server(tls_stream));
     let mut reader = WireReader { inner: read_half };
-    let mut writer = WireWriter { inner: write_half };
+    let mut writer = WireWriter {
+        inner: write_half,
+        #[cfg(windows)]
+        socket,
+    };
 
     let hello = tokio::time::timeout(Duration::from_secs(5), reader.recv_msg())
         .await
@@ -396,9 +462,15 @@ pub async fn connect_to_receiver(addr: SocketAddr, secret: &str) -> Result<WireC
         .and_then(|g| *g)
         .context("missing peer TLS certificate fingerprint")?;
 
+    #[cfg(windows)]
+    let socket = std::os::windows::io::AsRawSocket::as_raw_socket(tls_stream.get_ref().0);
     let (read_half, write_half) = tokio::io::split(TlsStream::Client(tls_stream));
     let mut reader = WireReader { inner: read_half };
-    let mut writer = WireWriter { inner: write_half };
+    let mut writer = WireWriter {
+        inner: write_half,
+        #[cfg(windows)]
+        socket,
+    };
 
     let local_name = gethostname::gethostname().to_string_lossy().into_owned();
     let proof = compute_auth_proof(secret, &cert_sha256, PeerRole::Host);

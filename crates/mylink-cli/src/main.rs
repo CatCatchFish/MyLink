@@ -1,5 +1,7 @@
 //! MyLink CLI — Ultra-low-latency Windows (Controller) -> macOS (Receiver) software KVM.
 
+#[cfg(any(target_os = "macos", test))]
+mod motion;
 mod queue;
 mod session;
 use queue::InputQueue;
@@ -53,6 +55,10 @@ enum Command {
         /// Outward edge push pixels required before crossing (prevents accidental edge jumps).
         #[arg(long, default_value_t = 2.0)]
         edge_resistance: f64,
+
+        /// Group input and heartbeats into fewer writes on unreliable links (0 disables).
+        #[arg(long, default_value_t=0, value_parser=clap::value_parser!(u64).range(0..=100))]
+        batch_ms: u64,
     },
 
     /// Run on macOS (controlled machine) to receive input from Windows.
@@ -68,6 +74,10 @@ enum Command {
         /// Invert scroll direction to match macOS natural scrolling if needed.
         #[arg(long, default_value_t = false)]
         natural_scroll: bool,
+
+        /// Local smoothing span in 16 ms steps (default: auto, 0: off).
+        #[arg(long, value_parser=clap::value_parser!(u64).range(0..=80))]
+        smooth_ms: Option<u64>,
     },
 }
 
@@ -133,17 +143,21 @@ async fn main() -> Result<()> {
             speed,
             scroll_speed,
             edge_resistance,
+            batch_ms,
         } => {
             #[cfg(windows)]
             {
                 run_windows_host(
                     pin,
                     peer,
-                    edge.into(),
-                    keymap.into(),
-                    speed,
-                    scroll_speed,
-                    edge_resistance,
+                    mylink_router::RouterConfig {
+                        mac_edge: edge.into(),
+                        keymap: keymap.into(),
+                        pointer_speed: speed,
+                        scroll_speed,
+                        edge_resistance_px: edge_resistance,
+                    },
+                    Duration::from_millis(batch_ms),
                 )
                 .await
             }
@@ -157,6 +171,7 @@ async fn main() -> Result<()> {
                     speed,
                     scroll_speed,
                     edge_resistance,
+                    batch_ms,
                 );
                 anyhow::bail!("`mylink host` is only supported on Windows in this MVP.");
             }
@@ -165,14 +180,15 @@ async fn main() -> Result<()> {
             port,
             pin,
             natural_scroll,
+            smooth_ms,
         } => {
             #[cfg(target_os = "macos")]
             {
-                run_macos_receiver(port, pin, natural_scroll).await
+                run_macos_receiver(port, pin, natural_scroll, smooth_ms).await
             }
             #[cfg(not(target_os = "macos"))]
             {
-                let _ = (port, pin, natural_scroll);
+                let _ = (port, pin, natural_scroll, smooth_ms);
                 anyhow::bail!("`mylink receiver` is only supported on macOS in this MVP.");
             }
         }
@@ -231,11 +247,8 @@ fn init_logging(file_name: &str) {
 async fn run_windows_host(
     pin: String,
     peer_override: Option<SocketAddr>,
-    edge: EdgeSide,
-    keymap: KeyMapPreset,
-    speed: f64,
-    scroll_speed: f64,
-    edge_resistance: f64,
+    config: mylink_router::RouterConfig,
+    batch: Duration,
 ) -> Result<()> {
     use mylink_core::DesktopGeometry;
     use mylink_input::windows::{enumerate_displays, WinHostCapture};
@@ -243,6 +256,14 @@ async fn run_windows_host(
     use mylink_router::{HostRouter, RouterConfig, RouterOutput};
     use std::sync::{Arc, Mutex, OnceLock};
     use tokio::sync::Notify;
+    let RouterConfig {
+        mac_edge: edge,
+        keymap,
+        pointer_speed: speed,
+        scroll_speed,
+        edge_resistance_px: edge_resistance,
+    } = config;
+    info!("Input batch interval: {} ms", batch.as_millis());
     anyhow::ensure!(
         speed.is_finite() && speed > 0. && scroll_speed.is_finite() && scroll_speed > 0.,
         "speed multipliers must be finite and positive"
@@ -260,16 +281,7 @@ async fn run_windows_host(
         );
     }
 
-    let router = Arc::new(Mutex::new(HostRouter::new(
-        RouterConfig {
-            mac_edge: edge,
-            keymap,
-            pointer_speed: speed,
-            scroll_speed,
-            edge_resistance_px: edge_resistance,
-        },
-        win_geom,
-    )));
+    let router = Arc::new(Mutex::new(HostRouter::new(config, win_geom)));
 
     let queue = Arc::new(InputQueue::default());
     let producer = queue.clone();
@@ -369,7 +381,7 @@ async fn run_windows_host(
         queue.reset(false);
         router.lock().unwrap().on_peer_connected(mac_geom);
         let result = tokio::select! {
-            result = session::host(channel, &queue, |geom| {
+            result = session::host(channel, &queue, batch, |geom| {
                 router.lock().unwrap().update_mac_geometry(geom)
             }) => result,
             _ = overflow.notified() => Err(anyhow::anyhow!("input queue saturated or capture mode change failed")),
@@ -395,7 +407,12 @@ async fn run_windows_host(
 }
 
 #[cfg(target_os = "macos")]
-async fn run_macos_receiver(port: u16, pin: Option<String>, natural_scroll: bool) -> Result<()> {
+async fn run_macos_receiver(
+    port: u16,
+    pin: Option<String>,
+    natural_scroll: bool,
+    smooth_ms: Option<u64>,
+) -> Result<()> {
     use mylink_input::macos::{enumerate_displays, is_accessibility_trusted, MacInjector};
     use mylink_protocol::WireMessage;
     use rand::Rng;
@@ -436,7 +453,7 @@ async fn run_macos_receiver(port: u16, pin: Option<String>, natural_scroll: bool
     let inbox = Arc::new(InputQueue::default());
     let inbox_worker = inbox.clone();
     let runtime = tokio::runtime::Handle::current();
-    let (stop, mut stopped) = tokio::sync::oneshot::channel::<()>();
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
     let worker = std::thread::Builder::new()
         .name("mylink-mac-inject".into())
         .spawn(move || {
@@ -448,31 +465,27 @@ async fn run_macos_receiver(port: u16, pin: Option<String>, natural_scroll: bool
                 }
             };
             let _ = ready.send(Ok(()));
-            runtime.block_on(async {
-                loop {
-                    let msg = tokio::select! {
-                        biased;
-                        _ = &mut stopped => break,
-                        m = inbox_worker.next(None) => m,
-                    };
-                    match msg {
-                        WireMessage::FocusEnter { x, y, .. } => injector.focus_enter(x, y),
-                        WireMessage::FocusLeave { .. } => injector.release_all(),
-                        WireMessage::PointerMove { x, y, dx, dy, .. } => {
-                            injector.move_pointer(x, y, dx, dy);
-                        }
-                        WireMessage::Button {
-                            button, pressed, ..
-                        } => injector.button(button, pressed),
-                        WireMessage::Scroll { dx, dy, .. } => injector.scroll(dx, dy),
-                        WireMessage::Key { code, pressed, .. } => injector.key(code, pressed),
-                        _ => {}
-                    }
+            let motion = motion::Motion::new(smooth_ms);
+            runtime.block_on(motion.run(&inbox_worker, stopped, |msg| match msg {
+                WireMessage::FocusEnter { x, y, .. } => injector.focus_enter(x, y),
+                WireMessage::FocusLeave { .. } => injector.release_all(),
+                WireMessage::PointerMove { x, y, dx, dy, .. } => {
+                    injector.move_pointer(x, y, dx, dy);
                 }
-            });
+                WireMessage::Button {
+                    button, pressed, ..
+                } => injector.button(button, pressed),
+                WireMessage::Scroll { dx, dy, .. } => injector.scroll(dx, dy),
+                WireMessage::Key { code, pressed, .. } => injector.key(code, pressed),
+                _ => {}
+            }));
             // Dropping the injector releases any remaining keys and buttons.
         })?;
     initialized.await??;
+    info!(
+        "Pointer smoothing: {}",
+        smooth_ms.map_or_else(|| "auto".to_string(), |ms| format!("{} ms", ms / 16 * 16))
+    );
     info!("=========================================================");
     info!("MyLink macOS Receiver listening on TCP port {port} (TLS 1.3)");
     eprintln!("Pairing PIN: {pin}");

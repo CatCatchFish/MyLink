@@ -63,3 +63,28 @@ cargo test --locked -p mylink-cli --test receiver -- --ignored
 ```
 
 回环测试在同一进程运行两端 TLS 会话，5 秒内提交 2500 次移动，空闲 14 秒后验证累计位移和焦点切换。测试不会调用系统键鼠钩子或注入事件。双机验收时请另测连续穿屏、组合键、双击、拖拽、按住修饰键时断网，以及重连后的首次点击。
+
+### 连续移动时卡住的排查
+
+在 Windows 主控端追加 `--batch-ms 80` 可把相邻的键鼠事件和心跳合并为较少的 TLS 写入。Mac 接收端无需调整。该选项取值 0 到 100 毫秒，默认 0 保持原有发送方式。80 毫秒模式下持续移动约每秒更新 12 次，按键和点击也可能多等约 80 毫秒。若当前网络能稳定承载更高频率，可以逐步减小间隔。
+
+诊断时可在 Windows 启动前设置 `$env:RUST_LOG='info,mylink::session=debug'`，观察心跳序号、TCP 已发送字节、在途字节和累计重传字节。调试日志会持续写盘，测试结束后恢复默认日志等级。日志时间为 UTC。
+
+如需独立测试发包频率，先退出主控，保持 Mac 接收端运行。设置临时环境变量 `MYLINK_PIN` 为接收端 PIN 后运行 `cargo run --locked -p mylink-net --example heartbeat_probe -- 192.168.1.123:24800`，地址换成实际的 Mac 地址。该测试会替换已有的会话，只发送心跳，不注入键鼠事件。结束后清除临时环境变量。心跳测试的回复流量比实际鼠标移动大，结果只用于比较同一链路下不同发送间隔的表现。
+
+### Mac 本地平滑
+
+使用 80 毫秒合并发送时，建议在 Mac 上运行以下命令。更新前先按 Ctrl+C 退出旧接收端。
+
+```bash
+git pull --ff-only origin main
+cargo build --locked --release --bin mylink
+./target/release/mylink receiver --smooth-ms 64
+```
+
+接收端会把一次位置变化分成 5 步，第一步立即执行，其余 4 步间隔约 16 毫秒。不会额外发送网络消息。新的移动会接替尚未完成的移动。点击、滚动、按键和拖拽松开前先到达目标位置。切屏或断线时停止补间，静止时没有刷新定时器。
+
+- 省略 `--smooth-ms` 时按相邻移动的到达间隔自动调节，快速输入直接发送到系统。
+- `--smooth-ms 32` 会缩短跟手延迟，`--smooth-ms 0` 关闭平滑。固定时长可设为 0 到 80 毫秒，向下取整到 16 毫秒的倍数。
+- 如果要让已运行的 Windows 主控自动重连，Mac 重启时用 `--pin` 指定两端先前使用的同一配对码。省略该选项会生成新码，需要在 Windows 主控端更新。
+- 用 `cargo test --locked -p mylink-cli --bin mylink smooth_over_batched_tls -- --ignored --nocapture` 可检查本机 TLS 回环下的输出频率和累计位移，无需注入系统事件。
