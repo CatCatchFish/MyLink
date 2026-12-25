@@ -2,7 +2,7 @@
 //! Accessibility permission check, click-count tracking, and anti-stuck-key cleanup.
 
 use std::collections::HashSet;
-use std::ffi::c_void;
+use std::ffi::{c_char, c_int, c_void};
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Result};
@@ -71,7 +71,6 @@ const K_CG_EVENT_SOURCE_USER_DATA: CGEventField = 42;
 const K_CG_SCROLL_EVENT_UNIT_PIXEL: CGScrollEventUnit = 0;
 
 // Modifier flags + device-specific left/right bits
-const FLAG_ALPHA_SHIFT: CGEventFlags = 0x0001_0000;
 const FLAG_SHIFT: CGEventFlags = 0x0002_0000;
 const FLAG_CONTROL: CGEventFlags = 0x0004_0000;
 const FLAG_ALTERNATE: CGEventFlags = 0x0008_0000;
@@ -86,16 +85,24 @@ const DEV_LALT: CGEventFlags = 0x0000_0020;
 const DEV_RALT: CGEventFlags = 0x0000_0040;
 const DEV_RCTL: CGEventFlags = 0x0000_2000;
 
+const K_VK_SPACE: u16 = 0x31;
+const K_VK_LEFT_CONTROL: u16 = 0x3B;
+const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
+const RTLD_DEFAULT: *mut c_void = -2isize as *mut c_void;
+
 const MYLINK_USER_DATA: i64 = 0x4D59_4C4B;
 
 #[link(name = "CoreGraphics", kind = "framework")]
 extern "C" {
+    fn CGMainDisplayID() -> CGDirectDisplayID;
     fn CGGetActiveDisplayList(
         max_displays: u32,
         active_displays: *mut CGDirectDisplayID,
         display_count: *mut u32,
     ) -> i32;
     fn CGWarpMouseCursorPosition(point: CGPoint) -> i32;
+    fn CGDisplayHideCursor(display: CGDirectDisplayID) -> i32;
+    fn CGDisplayShowCursor(display: CGDirectDisplayID) -> i32;
     fn CGDisplayBounds(display: CGDirectDisplayID) -> CGRect;
     fn CGDisplayIsMain(display: CGDirectDisplayID) -> i32;
     fn CGDisplayPixelsWide(display: CGDirectDisplayID) -> usize;
@@ -130,7 +137,17 @@ extern "C" {
 
 #[link(name = "CoreFoundation", kind = "framework")]
 extern "C" {
+    static kCFBooleanTrue: *const c_void;
+    fn CFStringCreateWithCString(
+        alloc: *const c_void,
+        c_str: *const c_char,
+        encoding: u32,
+    ) -> *const c_void;
     fn CFRelease(cf: *const c_void);
+}
+
+extern "C" {
+    fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
 }
 
 #[link(name = "ApplicationServices", kind = "framework")]
@@ -185,10 +202,11 @@ pub fn enumerate_displays() -> Result<DesktopGeometry> {
 pub struct MacInjector {
     source: CGEventSourceRef,
     cursor: Point,
+    cursor_hidden: bool,
     natural_scroll: bool,
     held_keys: HashSet<KeyCode>,
     held_buttons: HashSet<MouseButton>,
-    caps_lock: bool,
+    caps_switch_held: bool,
     last_click: Option<(MouseButton, Point, Instant, i64)>,
     scroll_acc_x: f64,
     scroll_acc_y: f64,
@@ -212,13 +230,15 @@ impl MacInjector {
         unsafe {
             CGEventSourceSetLocalEventsSuppressionInterval(source, 0.0);
         }
+        enable_background_cursor();
         Ok(Self {
             source,
             cursor: Point::new(100.0, 100.0),
+            cursor_hidden: false,
             natural_scroll,
             held_keys: HashSet::new(),
             held_buttons: HashSet::new(),
-            caps_lock: false,
+            caps_switch_held: false,
             last_click: None,
             scroll_acc_x: 0.0,
             scroll_acc_y: 0.0,
@@ -229,17 +249,50 @@ impl MacInjector {
         })
     }
 
+    fn hide_cursor(&mut self) {
+        if self.cursor_hidden {
+            return;
+        }
+        let status = unsafe { CGDisplayHideCursor(CGMainDisplayID()) };
+        if status == 0 {
+            self.cursor_hidden = true;
+        } else {
+            warn!("CGDisplayHideCursor failed ({status})");
+        }
+    }
+
+    fn show_cursor(&mut self) {
+        if !self.cursor_hidden {
+            return;
+        }
+        let status = unsafe { CGDisplayShowCursor(CGMainDisplayID()) };
+        if status != 0 {
+            warn!("CGDisplayShowCursor failed ({status})");
+        }
+        self.cursor_hidden = false;
+    }
+
     pub fn focus_enter(&mut self, x: f64, y: f64) {
         self.delta_acc_x = 0.0;
         self.delta_acc_y = 0.0;
         self.scroll_acc_x = 0.0;
         self.scroll_acc_y = 0.0;
-        // Position the system cursor before posting the first mouse event.
+        // Position the system cursor before unhiding and posting the first mouse event.
         let status = unsafe { CGWarpMouseCursorPosition(quartz_point(x, y)) };
         if status != 0 {
             warn!("Cursor entry warp failed ({status}), using mouse event");
         }
+        self.show_cursor();
         self.move_pointer(x, y, 0.0, 0.0);
+    }
+
+    pub fn focus_leave(&mut self, hide_cursor: bool) {
+        self.release_all();
+        if hide_cursor {
+            self.hide_cursor();
+        } else {
+            self.show_cursor();
+        }
     }
 
     pub fn move_pointer(&mut self, x: f64, y: f64, dx: f64, dy: f64) {
@@ -362,14 +415,34 @@ impl MacInjector {
 
     pub fn key(&mut self, code: KeyCode, pressed: bool) {
         let repeat = pressed && !self.held_keys.insert(code);
-        if pressed {
-            if repeat && (code.is_modifier() || code == KeyCode::CAPS_LOCK) {
-                return;
+        if !pressed && !self.held_keys.remove(&code) {
+            return;
+        }
+
+        // Map Caps Lock to macOS's native input-source switch shortcut (Control + Space)
+        // so macOS displays its built-in input-source switcher indicator.
+        if code == KeyCode::CAPS_LOCK {
+            if pressed {
+                if repeat {
+                    return;
+                }
+                let ctrl_held = self.held_keys.contains(&KeyCode::LEFT_CTRL);
+                self.caps_switch_held = true;
+                if !ctrl_held {
+                    self.post_key_event(K_VK_LEFT_CONTROL, true, true, false);
+                }
+                self.post_key_event(K_VK_SPACE, true, false, false);
+            } else if self.caps_switch_held {
+                self.post_key_event(K_VK_SPACE, false, false, false);
+                self.caps_switch_held = false;
+                if !self.held_keys.contains(&KeyCode::LEFT_CTRL) {
+                    self.post_key_event(K_VK_LEFT_CONTROL, false, true, false);
+                }
             }
-            if code == KeyCode::CAPS_LOCK {
-                self.caps_lock = !self.caps_lock;
-            }
-        } else if !self.held_keys.remove(&code) {
+            return;
+        }
+
+        if pressed && repeat && code.is_modifier() {
             return;
         }
 
@@ -378,7 +451,10 @@ impl MacInjector {
             return;
         };
 
-        let is_mod = code.is_modifier() || code == KeyCode::CAPS_LOCK;
+        self.post_key_event(mac_vk, pressed, code.is_modifier(), repeat);
+    }
+
+    fn post_key_event(&self, mac_vk: u16, pressed: bool, is_mod: bool, repeat: bool) {
         let ev = unsafe { CGEventCreateKeyboardEvent(self.source, mac_vk, pressed) };
         if ev.is_null() {
             return;
@@ -401,11 +477,10 @@ impl MacInjector {
         self.last_click = None;
         let keys: Vec<KeyCode> = self.held_keys.iter().copied().collect();
         for k in keys {
-            if k != KeyCode::CAPS_LOCK {
-                self.key(k, false);
-            }
+            self.key(k, false);
         }
         self.held_keys.clear();
+        self.caps_switch_held = false;
 
         let buttons: Vec<MouseButton> = self.held_buttons.iter().copied().collect();
         for b in buttons {
@@ -416,8 +491,8 @@ impl MacInjector {
 
     fn current_flags(&self) -> CGEventFlags {
         let mut flags: CGEventFlags = 0;
-        if self.caps_lock {
-            flags |= FLAG_ALPHA_SHIFT;
+        if self.caps_switch_held {
+            flags |= FLAG_CONTROL | DEV_LCTL;
         }
         for &k in &self.held_keys {
             match k {
@@ -439,8 +514,50 @@ impl MacInjector {
 impl Drop for MacInjector {
     fn drop(&mut self) {
         self.release_all();
+        self.show_cursor();
         if !self.source.is_null() {
             unsafe { CFRelease(self.source) };
+        }
+    }
+}
+
+/// Allows this background/CLI process to hide/show the global macOS cursor via
+/// `CGDisplayHideCursor`/`CGDisplayShowCursor` without foreground app activation.
+fn enable_background_cursor() {
+    type MainConnFn = unsafe extern "C" fn() -> c_int;
+    type SetPropFn = unsafe extern "C" fn(c_int, c_int, *const c_void, *const c_void) -> c_int;
+
+    unsafe {
+        let mut conn_sym = dlsym(RTLD_DEFAULT, b"CGSMainConnectionID\0".as_ptr().cast());
+        if conn_sym.is_null() {
+            conn_sym = dlsym(RTLD_DEFAULT, b"_CGSDefaultConnection\0".as_ptr().cast());
+        }
+        let prop_sym = dlsym(
+            RTLD_DEFAULT,
+            b"CGSSetConnectionProperty\0".as_ptr().cast(),
+        );
+        if conn_sym.is_null() || prop_sym.is_null() {
+            warn!("CGS cursor property symbols unavailable; background cursor hiding may fail");
+            return;
+        }
+        let main_conn: MainConnFn = std::mem::transmute(conn_sym);
+        let set_prop: SetPropFn = std::mem::transmute(prop_sym);
+        let cid = main_conn();
+        let key = CFStringCreateWithCString(
+            std::ptr::null(),
+            b"SetsCursorInBackground\0".as_ptr().cast(),
+            K_CF_STRING_ENCODING_UTF8,
+        );
+        if key.is_null() {
+            warn!("Failed to create CFString for SetsCursorInBackground");
+            return;
+        }
+        let status = set_prop(cid, cid, key, kCFBooleanTrue);
+        CFRelease(key);
+        if status != 0 {
+            warn!("CGSSetConnectionProperty(SetsCursorInBackground) failed ({status})");
+        } else {
+            debug!("Enabled macOS SetsCursorInBackground on CGS connection {cid}");
         }
     }
 }

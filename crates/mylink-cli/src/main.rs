@@ -1,7 +1,5 @@
 //! MyLink CLI — Ultra-low-latency Windows (Controller) -> macOS (Receiver) software KVM.
 
-#[cfg(target_os = "macos")]
-mod indicator;
 #[cfg(any(target_os = "macos", test))]
 mod motion;
 mod queue;
@@ -119,19 +117,8 @@ impl From<KeymapArg> for KeyMapPreset {
     }
 }
 
-fn main() -> Result<()> {
-    #[cfg(target_os = "macos")]
-    if std::env::args_os()
-        .nth(1)
-        .is_some_and(|arg| arg == "input-indicator")
-    {
-        return indicator::show();
-    }
-    run()
-}
-
 #[tokio::main(worker_threads = 2)]
-async fn run() -> Result<()> {
+async fn main() -> Result<()> {
     let cli = Cli::parse();
     let secret = match &cli.command {
         Command::Host { pin, .. } => Some(pin),
@@ -462,7 +449,6 @@ async fn run_macos_receiver(
     let acceptor = listener.acceptor();
     let cert_sha256 = listener.cert_sha256();
 
-    let indicator = indicator::start();
     let (ready, initialized) = tokio::sync::oneshot::channel();
     let inbox = Arc::new(InputQueue::default());
     let inbox_worker = inbox.clone();
@@ -482,7 +468,7 @@ async fn run_macos_receiver(
             let motion = motion::Motion::new(smooth_ms);
             runtime.block_on(motion.run(&inbox_worker, stopped, |msg| match msg {
                 WireMessage::FocusEnter { x, y, .. } => injector.focus_enter(x, y),
-                WireMessage::FocusLeave { .. } => injector.release_all(),
+                WireMessage::FocusLeave { epoch } => injector.focus_leave(epoch != 0),
                 WireMessage::PointerMove { x, y, dx, dy, .. } => {
                     injector.move_pointer(x, y, dx, dy);
                 }
@@ -490,12 +476,7 @@ async fn run_macos_receiver(
                     button, pressed, ..
                 } => injector.button(button, pressed),
                 WireMessage::Scroll { dx, dy, .. } => injector.scroll(dx, dy),
-                WireMessage::Key { code, pressed, .. } => {
-                    injector.key(code, pressed);
-                    if code == mylink_core::KeyCode::CAPS_LOCK && !pressed {
-                        let _ = indicator.try_send(());
-                    }
-                }
+                WireMessage::Key { code, pressed, .. } => injector.key(code, pressed),
                 _ => {}
             }));
             // Dropping the injector releases any remaining keys and buttons.

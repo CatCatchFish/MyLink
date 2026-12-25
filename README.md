@@ -93,6 +93,5 @@ cargo build --locked --release --bin mylink
 ### 左侧穿屏与输入法提示
 
 - Mac 在左侧时，Windows 主控使用 `--edge left --batch-ms 80`。穿出 Windows 左边缘后从 Mac 最右侧进入，反向从 Windows 最左侧进入。纵向位置按两块屏幕各自的可用高度等比例换算。快速斜移时取轨迹和屏幕边缘的交点，不把越界距离带到另一块屏幕。
-- Mac 接收端在正常返回 Windows 前将指针移到出口，断线时丢弃尚未执行的移动。进入 Mac 后先显示边缘位置，下一帧再执行同一批收到的移动。
-- 在远程控制期间松开 Caps Lock，Mac 会读取当前输入源，在屏幕下方显示约 0.9 秒。提示由短时运行的本地窗口显示，不改变系统切换设置。显示的是系统输入源名称，部分第三方输入法内部的中英文模式可能共用同一名称。
-- 可在 Mac 终端单独执行 `./target/release/mylink input-indicator` 查看提示效果，不需要断开已运行的接收端。
+- Mac 接收端在正常返回 Windows 前将指针移到出口并隐藏 Mac 光标（避免边缘残留光标像素），切回 Mac 或断线重置/退出时自动恢复显示。进入 Mac 后先定位并显示边缘位置，下一帧再执行同一批收到的移动。
+- 在远程控制 Mac 期间，按 Windows 的 `Caps Lock`（或 `CtrlAsCmd` 预设下的 `Win + Space`）会向 macOS 发送系统原生的 `Control + Space` 快捷键，直接触发 macOS 自带的输入法切换及原生提示，不使用额外弹框。
