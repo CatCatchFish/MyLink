@@ -5,7 +5,7 @@ use std::collections::HashSet;
 use std::ffi::c_void;
 use std::time::{Duration, Instant};
 
-use anyhow::{Result, bail};
+use anyhow::{bail, Result};
 use mylink_core::{DesktopGeometry, DisplayInfo, KeyCode, MouseButton, Point, Rect};
 use tracing::{debug, warn};
 
@@ -95,7 +95,7 @@ extern "C" {
         display_count: *mut u32,
     ) -> i32;
     fn CGDisplayBounds(display: CGDirectDisplayID) -> CGRect;
-    fn CGDisplayIsMain(display: CGDirectDisplayID) -> bool;
+    fn CGDisplayIsMain(display: CGDirectDisplayID) -> i32;
     fn CGDisplayPixelsWide(display: CGDirectDisplayID) -> usize;
 
     fn CGEventSourceCreate(state_id: i32) -> CGEventSourceRef;
@@ -152,7 +152,7 @@ pub fn enumerate_displays() -> Result<DesktopGeometry> {
     let mut displays = Vec::with_capacity(count as usize);
     for &id in &ids[..count as usize] {
         let bounds = unsafe { CGDisplayBounds(id) };
-        let is_primary = unsafe { CGDisplayIsMain(id) };
+        let is_primary = unsafe { CGDisplayIsMain(id) } != 0;
         let px_w = unsafe { CGDisplayPixelsWide(id) } as f64;
         let scale = if bounds.size.width > 0.0 {
             (px_w / bounds.size.width).max(1.0)
@@ -193,10 +193,8 @@ pub struct MacInjector {
     delta_acc_x: f64,
     delta_acc_y: f64,
     event_number: i64,
+    clicks: std::collections::HashMap<MouseButton, (i64, i64)>,
 }
-
-// SAFETY: `MacInjector` is owned by a single task/thread at a time; CGEventSourceRef is thread-safe.
-unsafe impl Send for MacInjector {}
 
 impl MacInjector {
     pub fn new(natural_scroll: bool) -> Result<Self> {
@@ -225,6 +223,7 @@ impl MacInjector {
             delta_acc_x: 0.0,
             delta_acc_y: 0.0,
             event_number: 1,
+            clicks: Default::default(),
         })
     }
 
@@ -275,7 +274,7 @@ impl MacInjector {
         let pt = quartz_point(self.cursor.x, self.cursor.y);
         let btn_num = mouse_button_num(button);
 
-        let click_state = if pressed {
+        let (number, click_state) = if pressed {
             self.held_buttons.insert(button);
             let now = Instant::now();
             let count = match self.last_click {
@@ -290,13 +289,15 @@ impl MacInjector {
                 _ => 1,
             };
             self.last_click = Some((button, self.cursor, now, count));
-            count
+            self.event_number += 1;
+            self.clicks.insert(button, (self.event_number, count));
+            (self.event_number, count)
         } else {
             self.held_buttons.remove(&button);
-            self.last_click
-                .filter(|(b, _, _, _)| *b == button)
-                .map(|(_, _, _, c)| c)
-                .unwrap_or(1)
+            let Some(click) = self.clicks.remove(&button) else {
+                return;
+            };
+            click
         };
 
         let ev_type = match (button, pressed) {
@@ -312,11 +313,10 @@ impl MacInjector {
         if ev.is_null() {
             return;
         }
-        self.event_number += 1;
         unsafe {
             CGEventSetFlags(ev, self.current_flags());
             CGEventSetIntegerValueField(ev, K_CG_MOUSE_EVENT_CLICK_STATE, click_state);
-            CGEventSetIntegerValueField(ev, K_CG_MOUSE_EVENT_NUMBER, self.event_number);
+            CGEventSetIntegerValueField(ev, K_CG_MOUSE_EVENT_NUMBER, number);
             if btn_num >= 2 {
                 CGEventSetIntegerValueField(ev, K_CG_MOUSE_EVENT_BUTTON_NUMBER, btn_num as i64);
             }
@@ -340,14 +340,7 @@ impl MacInjector {
         self.scroll_acc_y -= iy as f64;
 
         let ev = unsafe {
-            CGEventCreateScrollWheelEvent2(
-                self.source,
-                K_CG_SCROLL_EVENT_UNIT_PIXEL,
-                2,
-                iy,
-                ix,
-                0,
-            )
+            CGEventCreateScrollWheelEvent2(self.source, K_CG_SCROLL_EVENT_UNIT_PIXEL, 2, iy, ix, 0)
         };
         if ev.is_null() {
             return;
@@ -361,15 +354,16 @@ impl MacInjector {
     }
 
     pub fn key(&mut self, code: KeyCode, pressed: bool) {
-        if code == KeyCode::CAPS_LOCK {
-            if pressed {
+        if pressed {
+            let first = self.held_keys.insert(code);
+            if !first && (code.is_modifier() || code == KeyCode::CAPS_LOCK) {
+                return;
+            }
+            if code == KeyCode::CAPS_LOCK {
                 self.caps_lock = !self.caps_lock;
             }
-        }
-        if pressed {
-            self.held_keys.insert(code);
-        } else {
-            self.held_keys.remove(&code);
+        } else if !self.held_keys.remove(&code) {
+            return;
         }
 
         let Some(mac_vk) = keymap::hid_to_mac_vk(code) else {
@@ -395,6 +389,7 @@ impl MacInjector {
 
     /// Releases every key and mouse button currently held remotely (anti-stuck-keys).
     pub fn release_all(&mut self) {
+        self.last_click = None;
         let keys: Vec<KeyCode> = self.held_keys.iter().copied().collect();
         for k in keys {
             if k != KeyCode::CAPS_LOCK {

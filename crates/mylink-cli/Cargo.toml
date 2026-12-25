@@ -11,7 +11,6 @@ path = "src/main.rs"
 [dependencies]
 mylink-core.workspace = true
 mylink-protocol.workspace = true
-mylink-router.workspace = true
 mylink-net.workspace = true
 mylink-input.workspace = true
 
@@ -23,3 +22,6 @@ tracing-subscriber = { workspace = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 rand.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+mylink-router.workspace = true

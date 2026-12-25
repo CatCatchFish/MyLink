@@ -1,6 +1,6 @@
 #![cfg(target_os = "macos")]
 
-use mylink_net::{WireChannel, connect_to_receiver};
+use mylink_net::{connect_to_receiver, WireChannel};
 use mylink_protocol::WireMessage;
 use std::time::Duration;
 use tokio::time::{sleep, timeout};
@@ -43,16 +43,14 @@ async fn receiver_survives_idle_and_session_replacement() {
         ping(&mut host, seq).await;
         let next = connect_to_receiver(addr, &pin).await.unwrap();
         // Old session must be closed cleanly by preemption.
-        assert!(
-            timeout(Duration::from_secs(2), host.recv_msg())
-                .await
-                .unwrap()
-                .is_err()
-        );
+        assert!(timeout(Duration::from_secs(2), host.recv_msg())
+            .await
+            .unwrap()
+            .is_err());
         host = next;
     }
-    // Idle for 12s, then continue pinging cleanly.
-    sleep(Duration::from_secs(12)).await;
+    // Idle for less than the 12s heartbeat deadline, then continue pinging cleanly.
+    sleep(Duration::from_secs(6)).await;
     for seq in 5..=20 {
         ping(&mut host, seq).await;
         if seq < 20 {

@@ -58,6 +58,7 @@ pub enum RouterOutput {
 enum KeyRoute {
     Local,
     Remote(KeyCode),
+    Suppressed,
 }
 
 /// Pure routing state machine owned by the Windows Host.
@@ -117,6 +118,10 @@ impl HostRouter {
         self.remote_cursor
     }
 
+    pub fn take_outputs(&mut self) -> std::vec::Drain<'_, RouterOutput> {
+        self.outputs.drain(..)
+    }
+
     pub fn drain_outputs(&mut self) -> Vec<RouterOutput> {
         std::mem::take(&mut self.outputs)
     }
@@ -154,7 +159,7 @@ impl HostRouter {
 
     /// Toggle focus programmatically (e.g., via shortcut).
     pub fn toggle_focus(&mut self) {
-        if !self.connected {
+        if !self.connected || (!self.remote_focus && !self.pressed_buttons.is_empty()) {
             return;
         }
         if self.remote_focus {
@@ -172,9 +177,7 @@ impl HostRouter {
             InputEvent::Key { code, pressed } => self.handle_key(code, pressed),
             InputEvent::Button { button, pressed } => self.handle_button(button, pressed),
             InputEvent::Scroll { dx, dy } => self.handle_scroll(dx, dy),
-            InputEvent::PointerDelta { dx, dy } => {
-                self.handle_pointer(dx, dy, captured.cursor)
-            }
+            InputEvent::PointerDelta { dx, dy } => self.handle_pointer(dx, dy, captured.cursor),
         }
     }
 
@@ -186,7 +189,12 @@ impl HostRouter {
         }
 
         // Emergency escape chord: Ctrl + Alt + Shift + Esc -> always reclaim local control!
-        if pressed && code == KeyCode::ESCAPE && self.is_emergency_modifiers_held() {
+        if pressed
+            && !self.pressed_keys.contains_key(&code)
+            && code == KeyCode::ESCAPE
+            && self.is_emergency_modifiers_held()
+        {
+            self.pressed_keys.insert(code, KeyRoute::Suppressed);
             if self.remote_focus {
                 let return_pos = self.win_geom.primary_bounds().center();
                 self.leave_remote(return_pos);
@@ -195,7 +203,12 @@ impl HostRouter {
         }
 
         // Quick focus toggle chord: Ctrl + Alt + Shift + Tab (handy when edge crossing is blocked)
-        if pressed && code == KeyCode::keyboard(0x2B) && self.is_emergency_modifiers_held() {
+        if pressed
+            && !self.pressed_keys.contains_key(&code)
+            && code == KeyCode::keyboard(0x2B)
+            && self.is_emergency_modifiers_held()
+        {
+            self.pressed_keys.insert(code, KeyRoute::Suppressed);
             self.toggle_focus();
             return Disposition::Swallow;
         }
@@ -205,6 +218,7 @@ impl HostRouter {
             if let Some(&route) = self.pressed_keys.get(&code) {
                 return match route {
                     KeyRoute::Local => Disposition::Pass,
+                    KeyRoute::Suppressed => Disposition::Swallow,
                     KeyRoute::Remote(mapped) => {
                         self.outputs.push(RouterOutput::Send(WireMessage::Key {
                             epoch: self.epoch,
@@ -242,6 +256,7 @@ impl HostRouter {
                     }
                     Disposition::Swallow
                 }
+                Some(KeyRoute::Suppressed) => Disposition::Swallow,
                 Some(KeyRoute::Local) | None => Disposition::Pass,
             }
         }
@@ -264,7 +279,7 @@ impl HostRouter {
         } else {
             let was_remote = self.pressed_buttons.remove(&button).unwrap_or(false);
             if was_remote {
-                if self.connected {
+                if self.connected && self.remote_focus {
                     self.outputs.push(RouterOutput::Send(WireMessage::Button {
                         epoch: self.epoch,
                         button,
@@ -298,7 +313,7 @@ impl HostRouter {
 
         if !self.remote_focus {
             // Block edge crossing while any local mouse button is held (e.g., dragging a window).
-            if self.pressed_buttons.values().any(|&is_remote| !is_remote) {
+            if !self.pressed_buttons.is_empty() {
                 self.edge_push_acc = 0.0;
                 return Disposition::Pass;
             }
@@ -422,13 +437,14 @@ impl HostRouter {
 
             let clamped = mac.clamp_to_nearest_display(raw_next);
             self.remote_cursor = clamped;
-            self.outputs.push(RouterOutput::Send(WireMessage::PointerMove {
-                epoch: self.epoch,
-                x: clamped.x,
-                y: clamped.y,
-                dx: sdx,
-                dy: sdy,
-            }));
+            self.outputs
+                .push(RouterOutput::Send(WireMessage::PointerMove {
+                    epoch: self.epoch,
+                    x: clamped.x,
+                    y: clamped.y,
+                    dx: sdx,
+                    dy: sdy,
+                }));
             Disposition::Swallow
         }
     }
@@ -443,11 +459,12 @@ impl HostRouter {
             mode: CaptureMode::Remote,
             warp_to: None,
         });
-        self.outputs.push(RouterOutput::Send(WireMessage::FocusEnter {
-            epoch: self.epoch,
-            x: entry.x,
-            y: entry.y,
-        }));
+        self.outputs
+            .push(RouterOutput::Send(WireMessage::FocusEnter {
+                epoch: self.epoch,
+                x: entry.x,
+                y: entry.y,
+            }));
         self.outputs.push(RouterOutput::FocusChanged {
             remote: true,
             epoch: self.epoch,
@@ -463,44 +480,38 @@ impl HostRouter {
         self.remote_focus = false;
         self.edge_push_acc = 0.0;
 
-        // Release any remotely held keys/buttons on the receiver to prevent stuck keys.
+        // FocusLeave releases all remote inputs. Keep swallowing repeats
+        // and unmatched releases until the physical key is up.
         if notify_peer && self.connected {
-            let remote_keys: Vec<KeyCode> = self
-                .pressed_keys
-                .values()
-                .filter_map(|r| match r {
-                    KeyRoute::Remote(k) => Some(*k),
-                    KeyRoute::Local => None,
-                })
-                .collect();
-            for code in remote_keys {
-                self.outputs.push(RouterOutput::Send(WireMessage::Key {
-                    epoch: self.epoch,
-                    code,
-                    pressed: false,
-                }));
+            let epoch = self.epoch - 1;
+            for route in self.pressed_keys.values() {
+                if let KeyRoute::Remote(code) = route {
+                    self.outputs.push(RouterOutput::Send(WireMessage::Key {
+                        epoch,
+                        code: *code,
+                        pressed: false,
+                    }));
+                }
             }
-            let remote_buttons: Vec<MouseButton> = self
-                .pressed_buttons
-                .iter()
-                .filter_map(|(&b, &is_remote)| is_remote.then_some(b))
-                .collect();
-            for button in remote_buttons {
-                self.outputs.push(RouterOutput::Send(WireMessage::Button {
-                    epoch: self.epoch,
-                    button,
-                    pressed: false,
-                }));
+            for (&button, &remote) in &self.pressed_buttons {
+                if remote {
+                    self.outputs.push(RouterOutput::Send(WireMessage::Button {
+                        epoch,
+                        button,
+                        pressed: false,
+                    }));
+                }
             }
-            self.outputs.push(RouterOutput::Send(WireMessage::FocusLeave {
-                epoch: self.epoch,
-            }));
+            self.outputs
+                .push(RouterOutput::Send(WireMessage::FocusLeave {
+                    epoch: self.epoch,
+                }));
         }
-
-        // Remove remote-routed records so subsequent physical releases pass harmlessly.
-        self.pressed_keys
-            .retain(|_, route| matches!(route, KeyRoute::Local));
-        self.pressed_buttons.retain(|_, is_remote| !*is_remote);
+        for route in self.pressed_keys.values_mut() {
+            if matches!(route, KeyRoute::Remote(_)) {
+                *route = KeyRoute::Suppressed;
+            }
+        }
 
         self.outputs.push(RouterOutput::SetCaptureMode {
             mode: CaptureMode::Local,
@@ -676,7 +687,10 @@ mod tests {
 
         // Move inside macOS.
         let d = router.on_local_event(&CapturedEvent {
-            event: InputEvent::PointerDelta { dx: 100.0, dy: 20.0 },
+            event: InputEvent::PointerDelta {
+                dx: 100.0,
+                dy: 20.0,
+            },
             cursor: None,
         });
         assert_eq!(d, Disposition::Swallow);
@@ -685,16 +699,18 @@ mod tests {
 
         // Push back left across macOS left edge -> immediately returns to Windows!
         let d = router.on_local_event(&CapturedEvent {
-            event: InputEvent::PointerDelta { dx: -500.0, dy: 0.0 },
+            event: InputEvent::PointerDelta {
+                dx: -500.0,
+                dy: 0.0,
+            },
             cursor: None,
         });
         assert_eq!(d, Disposition::Swallow);
         assert!(!router.is_remote());
         let outs = router.drain_outputs();
-        assert!(outs.iter().any(|o| matches!(
-            o,
-            RouterOutput::Send(WireMessage::FocusLeave { .. })
-        )));
+        assert!(outs
+            .iter()
+            .any(|o| matches!(o, RouterOutput::Send(WireMessage::FocusLeave { .. }))));
         assert!(outs.iter().any(|o| matches!(
             o,
             RouterOutput::SetCaptureMode {
@@ -782,7 +798,10 @@ mod tests {
         });
         // Try dragging way past left edge -> must stay on macOS!
         router.on_local_event(&CapturedEvent {
-            event: InputEvent::PointerDelta { dx: -5000.0, dy: 0.0 },
+            event: InputEvent::PointerDelta {
+                dx: -5000.0,
+                dy: 0.0,
+            },
             cursor: None,
         });
         assert!(router.is_remote());
@@ -803,7 +822,10 @@ mod tests {
 
         // Fast movement in the middle of Windows screen must NEVER cross.
         let d = router.on_local_event(&CapturedEvent {
-            event: InputEvent::PointerDelta { dx: -300.0, dy: 0.0 },
+            event: InputEvent::PointerDelta {
+                dx: -300.0,
+                dy: 0.0,
+            },
             cursor: Some(Point::new(800.0, 720.0)),
         });
         assert_eq!(d, Disposition::Pass);
@@ -822,5 +844,94 @@ mod tests {
             "unexpected mac entry x={}",
             router.remote_cursor().x
         );
+    }
+
+    #[test]
+    fn hotkey_repeat_and_orphan_releases_stay_suppressed() {
+        let (win, mac) = test_geoms();
+        let mut router = HostRouter::new(Default::default(), win);
+        router.on_peer_connected(mac);
+        let key = |code, pressed| CapturedEvent {
+            event: InputEvent::Key { code, pressed },
+            cursor: None,
+        };
+        for code in [KeyCode::LEFT_CTRL, KeyCode::LEFT_ALT, KeyCode::LEFT_SHIFT] {
+            assert_eq!(router.on_local_event(&key(code, true)), Disposition::Pass);
+        }
+        let tab = KeyCode::keyboard(0x2B);
+        for _ in 0..8 {
+            assert_eq!(router.on_local_event(&key(tab, true)), Disposition::Swallow);
+            assert!(router.is_remote());
+        }
+        assert_eq!(
+            router.on_local_event(&key(tab, false)),
+            Disposition::Swallow
+        );
+        let a = KeyCode::keyboard(4);
+        router.on_local_event(&key(a, true));
+        router.on_peer_disconnected();
+        assert_eq!(router.on_local_event(&key(a, true)), Disposition::Swallow);
+        assert_eq!(router.on_local_event(&key(a, false)), Disposition::Swallow);
+        assert_eq!(router.on_local_event(&key(a, true)), Disposition::Pass);
+    }
+
+    #[test]
+    fn returns_on_all_edges_and_releases_drag_on_escape() {
+        for (side, dx, dy) in [
+            (EdgeSide::Right, -5000., 0.),
+            (EdgeSide::Left, 5000., 0.),
+            (EdgeSide::Top, 0., 5000.),
+            (EdgeSide::Bottom, 0., -5000.),
+        ] {
+            let (win, mac) = test_geoms();
+            let mut r = HostRouter::new(
+                RouterConfig {
+                    mac_edge: side,
+                    ..Default::default()
+                },
+                win,
+            );
+            r.on_peer_connected(mac);
+            r.toggle_focus();
+            r.on_local_event(&CapturedEvent {
+                event: InputEvent::PointerDelta { dx, dy },
+                cursor: None,
+            });
+            assert!(!r.is_remote());
+            r.toggle_focus();
+            let epoch = r.epoch();
+            let button = |pressed| CapturedEvent {
+                event: InputEvent::Button {
+                    button: MouseButton::Left,
+                    pressed,
+                },
+                cursor: None,
+            };
+            r.on_local_event(&button(true));
+            for code in [
+                KeyCode::LEFT_CTRL,
+                KeyCode::LEFT_ALT,
+                KeyCode::LEFT_SHIFT,
+                KeyCode::ESCAPE,
+            ] {
+                r.on_local_event(&CapturedEvent {
+                    event: InputEvent::Key {
+                        code,
+                        pressed: true,
+                    },
+                    cursor: None,
+                });
+            }
+            assert!(!r.is_remote());
+            assert!(r
+                .drain_outputs()
+                .contains(&RouterOutput::Send(WireMessage::Button {
+                    epoch,
+                    button: MouseButton::Left,
+                    pressed: false
+                })));
+            assert_eq!(r.on_local_event(&button(false)), Disposition::Swallow);
+            assert!(r.drain_outputs().is_empty());
+        }
     }
 }

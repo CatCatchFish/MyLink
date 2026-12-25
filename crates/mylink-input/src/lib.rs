@@ -9,8 +9,8 @@ pub mod windows;
 #[cfg(target_os = "macos")]
 pub mod macos;
 
-use std::sync::Arc;
 use mylink_core::{CaptureMode, CapturedEvent, DesktopGeometry, Disposition, Point};
+use std::sync::Arc;
 
 /// Synchronous callback invoked on the OS capture thread for every input event.
 pub type CaptureCallback = Arc<dyn Fn(&CapturedEvent) -> Disposition + Send + Sync>;

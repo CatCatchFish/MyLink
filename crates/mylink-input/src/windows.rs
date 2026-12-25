@@ -2,16 +2,17 @@
 //! enumeration, and crash-safe transparent-cover cursor hiding.
 
 use std::cell::RefCell;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{bail, Context, Result};
 use mylink_core::{
-    CaptureMode, CapturedEvent, DesktopGeometry, DisplayInfo, Disposition, InputEvent,
-    MouseButton, Point, Rect,
+    CaptureMode, CapturedEvent, DesktopGeometry, DisplayInfo, Disposition, InputEvent, MouseButton,
+    Point, Rect,
 };
-use tracing::{debug, info, warn};
+use tracing::{debug, info};
+use windows::core::w;
 use windows::Win32::Foundation::{
     BOOL, COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
 };
@@ -23,29 +24,27 @@ use windows::Win32::System::Threading::{
     GetCurrentThread, GetCurrentThreadId, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
 };
 use windows::Win32::UI::HiDpi::{
-    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForMonitor, MDT_EFFECTIVE_DPI,
-    SetProcessDpiAwarenessContext,
+    GetDpiForMonitor, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+    MDT_EFFECTIVE_DPI,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_KEYUP, MOUSEEVENTF_ABSOLUTE,
-    MOUSEEVENTF_MOVE, MOUSEEVENTF_VIRTUALDESK, MOUSEINPUT, SendInput, VIRTUAL_KEY,
+    SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_KEYUP,
+    MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_MOVE, MOUSEEVENTF_VIRTUALDESK, MOUSEINPUT, VIRTUAL_KEY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-    GetCursorPos, GetMessageW, GetSystemMetrics, HCURSOR, HHOOK, HWND_TOPMOST, KBDLLHOOKSTRUCT,
-    LLKHF_EXTENDED, LWA_ALPHA, MA_NOACTIVATE, MSG, MSLLHOOKSTRUCT, PostThreadMessageW,
-    RegisterClassExW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
-    SW_HIDE, SWP_NOACTIVATE, SWP_SHOWWINDOW, SetCursor, SetLayeredWindowAttributes, SetWindowPos,
-    SetWindowsHookExW, ShowWindow, TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL,
-    WH_MOUSE_LL, WM_APP, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
-    WM_MBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_QUIT,
-    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_XBUTTONDOWN,
-    WM_XBUTTONUP, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_POPUP,
+    CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos,
+    GetMessageW, GetSystemMetrics, PostThreadMessageW, RegisterClassExW, SetCursor,
+    SetLayeredWindowAttributes, SetWindowPos, SetWindowsHookExW, ShowWindow, TranslateMessage,
+    UnhookWindowsHookEx, HCURSOR, HHOOK, HWND_TOPMOST, KBDLLHOOKSTRUCT, LLKHF_EXTENDED, LWA_ALPHA,
+    MA_NOACTIVATE, MSG, MSLLHOOKSTRUCT, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+    SM_YVIRTUALSCREEN, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, WH_KEYBOARD_LL, WH_MOUSE_LL,
+    WM_APP, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP,
+    WM_MOUSEACTIVATE, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_QUIT, WM_RBUTTONDOWN,
+    WM_RBUTTONUP, WM_SETCURSOR, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_XBUTTONDOWN, WM_XBUTTONUP,
+    WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
-use windows::core::w;
 
-use crate::{CaptureCallback, HostCapture, keymap};
+use crate::{keymap, CaptureCallback, HostCapture};
 
 const MYLINK_EXTRA_TAG: usize = 0x4D59_4C4B; // "MYLK"
 const WM_MYLINK_SET_MODE: u32 = WM_APP + 10;
@@ -108,15 +107,14 @@ pub fn enumerate_displays() -> Result<DesktopGeometry> {
 
             let mut dpi_x = 96u32;
             let mut dpi_y = 96u32;
-            let scale = if unsafe {
-                GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y)
-            }
-            .is_ok()
-            {
-                (dpi_x as f64 / 96.0).max(1.0)
-            } else {
-                1.0
-            };
+            let scale =
+                if unsafe { GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) }
+                    .is_ok()
+                {
+                    (dpi_x as f64 / 96.0).max(1.0)
+                } else {
+                    1.0
+                };
 
             list.push(DisplayInfo {
                 id: name.clone(),
@@ -190,7 +188,10 @@ impl WinHostCapture {
             .recv()
             .context("Windows hook thread exited before initialization")??;
 
-        info!("Windows capture started on thread {tid} (park at {:.0},{:.0})", park.x, park.y);
+        info!(
+            "Windows capture started on thread {tid} (park at {:.0},{:.0})",
+            park.x, park.y
+        );
         Ok(Self {
             thread_id: AtomicU32::new(tid),
             running,
@@ -219,7 +220,10 @@ impl HostCapture for WinHostCapture {
         let tid = self.thread_id.load(Ordering::Acquire);
         if tid != 0 {
             unsafe {
-                let _ = PostThreadMessageW(tid, WM_MYLINK_SET_MODE, WPARAM(0), LPARAM(0));
+                if let Err(e) = PostThreadMessageW(tid, WM_MYLINK_SET_MODE, WPARAM(0), LPARAM(0)) {
+                    self.transition_fenced.store(false, Ordering::Release);
+                    return Err(e.into());
+                }
             }
         }
         Ok(())
@@ -284,22 +288,38 @@ fn run_hook_thread(
 
     let hmod = unsafe { GetModuleHandleW(None) }.unwrap_or_default();
     let mouse_hook = unsafe {
-        SetWindowsHookExW(WH_MOUSE_LL, Some(low_level_mouse_proc), HINSTANCE(hmod.0), 0)
+        SetWindowsHookExW(
+            WH_MOUSE_LL,
+            Some(low_level_mouse_proc),
+            HINSTANCE(hmod.0),
+            0,
+        )
     };
     let kbd_hook = unsafe {
-        SetWindowsHookExW(WH_KEYBOARD_LL, Some(low_level_keyboard_proc), HINSTANCE(hmod.0), 0)
+        SetWindowsHookExW(
+            WH_KEYBOARD_LL,
+            Some(low_level_keyboard_proc),
+            HINSTANCE(hmod.0),
+            0,
+        )
     };
 
     let (mouse_hook, kbd_hook) = match (mouse_hook, kbd_hook) {
         (Ok(m), Ok(k)) => (m, k),
         (m, k) => {
             if let Ok(h) = m {
-                unsafe { let _ = UnhookWindowsHookEx(h); }
+                unsafe {
+                    let _ = UnhookWindowsHookEx(h);
+                }
             }
             if let Ok(h) = k {
-                unsafe { let _ = UnhookWindowsHookEx(h); }
+                unsafe {
+                    let _ = UnhookWindowsHookEx(h);
+                }
             }
-            unsafe { let _ = DestroyWindow(cover_hwnd); }
+            unsafe {
+                let _ = DestroyWindow(cover_hwnd);
+            }
             HOOK_STATE.with(|c| *c.borrow_mut() = None);
             let _ = ready_tx.send(Err(anyhow::anyhow!("failed to install Windows LL hooks")));
             return;
@@ -433,7 +453,11 @@ fn inject_menu_mask() {
             ki: KEYBDINPUT {
                 wVk: VIRTUAL_KEY(0xE8),
                 wScan: 0,
-                dwFlags: if up { KEYEVENTF_KEYUP } else { Default::default() },
+                dwFlags: if up {
+                    KEYEVENTF_KEYUP
+                } else {
+                    Default::default()
+                },
                 time: 0,
                 dwExtraInfo: MYLINK_EXTRA_TAG,
             },
@@ -514,8 +538,10 @@ unsafe extern "system" fn low_level_mouse_proc(
 
     let msg = wparam.0 as u32;
     let swallow = HOOK_STATE.with(|cell| {
-        let mut borrow = cell.borrow_mut();
-        let Some(state) = borrow.as_mut() else {
+        let Ok(borrow) = cell.try_borrow() else {
+            return false;
+        };
+        let Some(state) = borrow.as_ref() else {
             return false;
         };
 
@@ -668,12 +694,19 @@ unsafe extern "system" fn low_level_keyboard_proc(
 
     let extended = (info.flags & LLKHF_EXTENDED) != Default::default();
     let Some(hid) = keymap::win_scancode_to_hid(info.scanCode, extended, info.vkCode) else {
-        warn!("unmapped Windows key: vk=0x{:X} scan=0x{:X} ext={}", info.vkCode, info.scanCode, extended);
+        if HOOK_STATE.with(|cell| {
+            cell.try_borrow()
+                .is_ok_and(|s| s.as_ref().is_some_and(|s| s.mode == CaptureMode::Remote))
+        }) {
+            return LRESULT(1);
+        }
         return unsafe { CallNextHookEx(HHOOK::default(), code, wparam, lparam) };
     };
 
     let swallow = HOOK_STATE.with(|cell| {
-        let borrow = cell.borrow();
+        let Ok(borrow) = cell.try_borrow() else {
+            return false;
+        };
         let Some(state) = borrow.as_ref() else {
             return false;
         };

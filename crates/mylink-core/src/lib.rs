@@ -101,7 +101,12 @@ impl DesktopGeometry {
             max_x = max_x.max(d.bounds.right());
             max_y = max_y.max(d.bounds.bottom());
         }
-        Rect::new(min_x, min_y, (max_x - min_x).max(1.0), (max_y - min_y).max(1.0))
+        Rect::new(
+            min_x,
+            min_y,
+            (max_x - min_x).max(1.0),
+            (max_y - min_y).max(1.0),
+        )
     }
 
     /// Primary display (falls back to first display or default 1920x1080).
@@ -252,11 +257,23 @@ pub enum MouseButton {
 /// Platform-independent captured input event.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum InputEvent {
-    PointerDelta { dx: f64, dy: f64 },
-    Button { button: MouseButton, pressed: bool },
+    PointerDelta {
+        dx: f64,
+        dy: f64,
+    },
+    Button {
+        button: MouseButton,
+        pressed: bool,
+    },
     /// Scroll amount in wheel notches (`dy > 0` = scroll up, `dx > 0` = scroll left).
-    Scroll { dx: f64, dy: f64 },
-    Key { code: KeyCode, pressed: bool },
+    Scroll {
+        dx: f64,
+        dy: f64,
+    },
+    Key {
+        code: KeyCode,
+        pressed: bool,
+    },
 }
 
 /// Event delivered synchronously from the native Windows hook thread to the router.

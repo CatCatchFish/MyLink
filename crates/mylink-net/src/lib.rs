@@ -1,12 +1,7 @@
 //! Encrypted TLS 1.3 over TCP (`TCP_NODELAY` + OS keepalive) transport and LAN mDNS discovery.
 //!
-//! Why TCP + TLS 1.3 instead of QUIC/UDP for single-hop LAN KVM:
-//! - Completely immune to home router UDP Flood / DoS protection and Windows UDP driver stalls.
-//! - `TCP_NODELAY` + sender/receiver pointer coalescing (~125 Hz) delivers the same single-digit ms
-//!   LAN latency while preserving strict ordering between pointer moves and clicks/keys.
-//!
 //! Security model:
-//! - Every connection uses TLS 1.3 encryption (self-signed Ed25519 certificate).
+//! - Every connection uses TLS 1.3 encryption (self-signed certificate).
 //! - Immediately after the TLS handshake, Host and Receiver perform mutual HMAC-SHA256
 //!   authentication bound to the server's TLS certificate SHA-256 fingerprint and shared PIN.
 
@@ -14,16 +9,16 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{bail, Context, Result};
 use mdns_sd::{ServiceDaemon, ServiceEvent, ServiceInfo};
 use mylink_core::{DisplayInfo, PeerRole};
 use mylink_protocol::{
-    MAX_FRAME_LEN, PROTOCOL_VERSION, WireMessage, compute_auth_proof, decode_payload,
-    encode_frame, verify_auth_proof,
+    compute_auth_proof, decode_payload, encode_frame, verify_auth_proof, WireMessage,
+    MAX_FRAME_LEN, PROTOCOL_VERSION,
 };
-use rustls::DigitallySignedStruct;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
+use rustls::DigitallySignedStruct;
 use sha2::{Digest, Sha256};
 use socket2::{SockRef, TcpKeepalive};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf};
@@ -170,8 +165,16 @@ fn configure_tcp_stream(stream: &TcpStream) {
 
 /// Writes a length-prefixed `WireMessage` onto an async stream and flushes immediately.
 pub async fn write_frame<W: AsyncWrite + Unpin>(writer: &mut W, msg: &WireMessage) -> Result<()> {
-    let bytes = encode_frame(msg)?;
-    writer.write_all(&bytes).await.context("TLS write failed")?;
+    let mut small = [0; 128];
+    let big;
+    let bytes = match mylink_protocol::encode_small_frame(msg, &mut small) {
+        Some(frame) => frame,
+        None => {
+            big = encode_frame(msg)?;
+            &big
+        }
+    };
+    writer.write_all(bytes).await.context("TLS write failed")?;
     writer.flush().await.context("TLS flush failed")?;
     Ok(())
 }
@@ -187,12 +190,19 @@ pub async fn read_frame<R: AsyncRead + Unpin>(reader: &mut R) -> Result<WireMess
     if len > MAX_FRAME_LEN {
         bail!("incoming frame too large: {len} bytes");
     }
-    let mut payload = vec![0u8; len];
+    let mut small = [0; 128];
+    let mut big;
+    let payload = if len <= small.len() {
+        &mut small[..len]
+    } else {
+        big = vec![0; len];
+        &mut big[..]
+    };
     reader
-        .read_exact(&mut payload)
+        .read_exact(payload)
         .await
         .context("TLS read frame payload failed")?;
-    Ok(decode_payload(&payload)?)
+    Ok(decode_payload(payload)?)
 }
 
 #[allow(deprecated)]
@@ -204,13 +214,12 @@ fn make_server_tls_config() -> Result<(rustls::ServerConfig, [u8; 32])> {
     let certified = rcgen::generate_simple_self_signed(vec!["mylink.local".to_string()])
         .context("failed to generate self-signed cert")?;
     let cert_der = CertificateDer::from(certified.cert.der().to_vec());
-    let key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
-        certified.key_pair.serialize_der(),
-    ));
+    let key_der =
+        PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(certified.key_pair.serialize_der()));
     let cert_sha256: [u8; 32] = Sha256::digest(cert_der.as_ref()).into();
 
     let tls = rustls::ServerConfig::builder_with_provider(ring_provider())
-        .with_safe_default_protocol_versions()
+        .with_protocol_versions(&[&rustls::version::TLS13])
         .context("TLS protocol versions failed")?
         .with_no_client_auth()
         .with_single_cert(vec![cert_der], key_der)
@@ -367,7 +376,7 @@ pub async fn connect_to_receiver(addr: SocketAddr, secret: &str) -> Result<WireC
     });
 
     let tls_cfg = rustls::ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
+        .with_protocol_versions(&[&rustls::version::TLS13])
         .context("TLS protocol versions failed")?
         .dangerous()
         .with_custom_certificate_verifier(verifier)
@@ -375,10 +384,11 @@ pub async fn connect_to_receiver(addr: SocketAddr, secret: &str) -> Result<WireC
 
     let connector = TlsConnector::from(Arc::new(tls_cfg));
     let server_name = ServerName::try_from("mylink.local").expect("valid DNS name");
-    let tls_stream = tokio::time::timeout(Duration::from_secs(5), connector.connect(server_name, tcp))
-        .await
-        .with_context(|| format!("TLS handshake timeout with {addr}"))?
-        .with_context(|| format!("TLS handshake failed with {addr}"))?;
+    let tls_stream =
+        tokio::time::timeout(Duration::from_secs(5), connector.connect(server_name, tcp))
+            .await
+            .with_context(|| format!("TLS handshake timeout with {addr}"))?
+            .with_context(|| format!("TLS handshake failed with {addr}"))?;
 
     let cert_sha256 = observed_sha256
         .lock()
@@ -478,7 +488,7 @@ pub async fn discover_receiver(timeout: Duration) -> Result<DiscoveredPeer> {
 
         while std::time::Instant::now() < deadline {
             let rem = deadline.saturating_duration_since(std::time::Instant::now());
-            match rx.recv_timeout(rem.min(Duration::from_millis(250))) {
+            match rx.recv_timeout(rem) {
                 Ok(ServiceEvent::ServiceResolved(info)) => {
                     let ipv4 = info
                         .get_addresses()
@@ -494,15 +504,13 @@ pub async fn discover_receiver(timeout: Duration) -> Result<DiscoveredPeer> {
                     }
                 }
                 Ok(_) => {}
-                Err(flume_err) => {
-                    if flume_err.to_string().contains("disconnected") {
-                        break;
-                    }
-                }
+                Err(_) => break,
             }
         }
         let _ = daemon.shutdown();
-        bail!("no MyLink receiver discovered via mDNS within {timeout:?}; pass --peer <MAC_IP:PORT>")
+        bail!(
+            "no MyLink receiver discovered via mDNS within {timeout:?}; pass --peer <MAC_IP:PORT>"
+        )
     })
     .await?
 }
