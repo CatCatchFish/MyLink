@@ -441,11 +441,12 @@ impl Drop for MacInjector {
     }
 }
 
-/// Floor coordinates to f32 precision so WindowServer never rounds right/bottom edge out of bounds.
+/// Preserve smooth sub-pixel f32 precision without integer `.floor()` stepping.
+/// WindowServer stores cursor coordinates as f32; casting cleanly avoids out-of-bounds jitter.
 fn quartz_point(x: f64, y: f64) -> CGPoint {
     CGPoint {
-        x: (x as f32).floor() as f64,
-        y: (y as f32).floor() as f64,
+        x: (x as f32) as f64,
+        y: (y as f32) as f64,
     }
 }
 

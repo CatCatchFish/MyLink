@@ -487,8 +487,17 @@ unsafe extern "system" fn low_level_mouse_proc(
                         }
                     }
                     CaptureMode::Remote => {
-                        let dx = pt.x - state.park.x;
-                        let dy = pt.y - state.park.y;
+                        // In WH_MOUSE_LL, GetCursorPos returns the current (pre-move) cursor
+                        // position, while info.pt is the proposed post-move position.
+                        // Swallowing WM_MOUSEMOVE keeps the cursor frozen without SetCursorPos!
+                        let mut cur = POINT::default();
+                        let (base_x, base_y) = if unsafe { GetCursorPos(&mut cur) }.is_ok() {
+                            (cur.x as f64, cur.y as f64)
+                        } else {
+                            (state.park.x, state.park.y)
+                        };
+                        let dx = pt.x - base_x;
+                        let dy = pt.y - base_y;
                         if dx == 0.0 && dy == 0.0 {
                             return true;
                         }
@@ -581,15 +590,6 @@ unsafe extern "system" fn low_level_mouse_proc(
         };
 
         let disp = (state.callback)(&captured);
-        if disp == Disposition::Swallow && state.mode == CaptureMode::Remote && msg == WM_MOUSEMOVE
-        {
-            // Keep cursor anchored at park point without visible motion.
-            let px = state.park.x.round() as i32;
-            let py = state.park.y.round() as i32;
-            if info.pt.x != px || info.pt.y != py {
-                unsafe { let _ = SetCursorPos(px, py); }
-            }
-        }
         disp == Disposition::Swallow
     });
 

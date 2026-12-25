@@ -14,8 +14,8 @@ use anyhow::{Context, Result, bail};
 use mdns_sd::{ServiceDaemon, ServiceEvent, ServiceInfo};
 use mylink_core::{DisplayInfo, PeerRole};
 use mylink_protocol::{
-    MAX_FRAME_LEN, PROTOCOL_VERSION, WireMessage, compute_auth_proof, decode_payload,
-    encode_frame, verify_auth_proof,
+    MAX_FRAME_LEN, PROTOCOL_VERSION, PointerDatagram, WireMessage, compute_auth_proof,
+    decode_payload, encode_frame, verify_auth_proof,
 };
 use quinn::{ClientConfig, Connection, Endpoint, RecvStream, SendStream, ServerConfig, TransportConfig};
 use rustls::DigitallySignedStruct;
@@ -51,6 +51,29 @@ impl WireChannel {
 
     pub async fn recv_msg(&mut self) -> Result<WireMessage> {
         read_frame(&mut self.recv).await
+    }
+
+    /// Sends a 32-byte unreliable QUIC datagram (zero Head-of-Line blocking for mouse moves).
+    pub fn send_pointer_datagram(&self, dgram: &PointerDatagram) -> Result<()> {
+        let raw = dgram.encode();
+        self.conn
+            .send_datagram(raw.to_vec().into())
+            .context("QUIC send_datagram failed")?;
+        Ok(())
+    }
+
+    /// Receives the next valid `PointerDatagram` from the QUIC connection.
+    pub async fn recv_pointer_datagram(&self) -> Result<PointerDatagram> {
+        loop {
+            let bytes = self
+                .conn
+                .read_datagram()
+                .await
+                .context("QUIC read_datagram failed")?;
+            if let Some(dgram) = PointerDatagram::decode(&bytes) {
+                return Ok(dgram);
+            }
+        }
     }
 }
 
@@ -88,6 +111,8 @@ fn build_transport_config() -> Arc<TransportConfig> {
     transport.keep_alive_interval(Some(Duration::from_millis(500)));
     transport
         .max_idle_timeout(Some(Duration::from_millis(2500).try_into().unwrap()));
+    transport.datagram_receive_buffer_size(Some(64 * 1024));
+    transport.datagram_send_buffer_size(64 * 1024);
     Arc::new(transport)
 }
 
@@ -469,7 +494,8 @@ mod tests {
                     .unwrap();
                 let m1 = ch.recv_msg().await.unwrap();
                 let m2 = ch.recv_msg().await.unwrap();
-                (m1, m2)
+                let d1 = ch.recv_pointer_datagram().await.unwrap();
+                (m1, m2, d1)
             }
         });
 
@@ -491,11 +517,21 @@ mod tests {
             code: KeyCode::LEFT_GUI,
             pressed: true,
         };
+        let dgram = PointerDatagram {
+            epoch: 1,
+            seq: 42,
+            x: 256.5,
+            y: 300.25,
+            dx: 3.5,
+            dy: -1.5,
+        };
         client.send_msg(&enter).await.unwrap();
         client.send_msg(&key).await.unwrap();
+        client.send_pointer_datagram(&dgram).unwrap();
 
-        let (r1, r2) = server.await.unwrap();
+        let (r1, r2, rd1) = server.await.unwrap();
         assert_eq!(r1, enter);
         assert_eq!(r2, key);
+        assert_eq!(rd1, dgram);
     }
 }

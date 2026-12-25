@@ -175,9 +175,18 @@ async fn run_windows_host(
     use mylink_core::DesktopGeometry;
     use mylink_input::HostCapture;
     use mylink_input::windows::{WinHostCapture, enumerate_displays};
-    use mylink_protocol::WireMessage;
+    use mylink_protocol::{PointerDatagram, WireMessage};
     use mylink_router::{HostRouter, RouterConfig, RouterOutput};
-    use tokio::sync::mpsc;
+    use tokio::sync::{Notify, mpsc};
+
+    #[derive(Clone, Copy, Debug)]
+    struct PendingPointer {
+        epoch: u64,
+        x: f64,
+        y: f64,
+        dx: f64,
+        dy: f64,
+    }
 
     let win_geom = enumerate_displays()?;
     info!("Windows displays detected ({}):", win_geom.displays.len());
@@ -199,12 +208,18 @@ async fn run_windows_host(
         win_geom,
     )));
 
-    let (wire_tx, mut wire_rx) = mpsc::channel::<WireMessage>(2048);
+    // Discrete reliable events (FocusEnter/Leave, Button, Scroll, Key).
+    let (wire_tx, mut wire_rx) = mpsc::channel::<WireMessage>(1024);
+    // Coalescing latest-only pointer mailbox (sent over unreliable QUIC datagrams).
+    let pointer_box: Arc<Mutex<Option<PendingPointer>>> = Arc::new(Mutex::new(None));
+    let pointer_notify = Arc::new(Notify::new());
     let capture_slot: Arc<OnceLock<Arc<WinHostCapture>>> = Arc::new(OnceLock::new());
 
     let router_cb = router.clone();
     let capture_cb = capture_slot.clone();
     let wire_tx_cb = wire_tx.clone();
+    let pointer_box_cb = pointer_box.clone();
+    let pointer_notify_cb = pointer_notify.clone();
 
     let capture = Arc::new(WinHostCapture::start(Arc::new(move |ev| {
         let mut guard = router_cb.lock().unwrap_or_else(|e| e.into_inner());
@@ -219,7 +234,53 @@ async fn run_windows_host(
                         let _ = cap.set_mode(mode, warp_to);
                     }
                 }
+                RouterOutput::Send(WireMessage::PointerMove {
+                    epoch,
+                    x,
+                    y,
+                    dx,
+                    dy,
+                }) => {
+                    if let Ok(mut slot) = pointer_box_cb.lock() {
+                        match slot.as_mut() {
+                            Some(p) if p.epoch == epoch => {
+                                p.x = x;
+                                p.y = y;
+                                p.dx += dx;
+                                p.dy += dy;
+                            }
+                            _ => {
+                                *slot = Some(PendingPointer {
+                                    epoch,
+                                    x,
+                                    y,
+                                    dx,
+                                    dy,
+                                });
+                            }
+                        }
+                    }
+                    pointer_notify_cb.notify_one();
+                }
                 RouterOutput::Send(msg) => {
+                    // Before any button/scroll/leave event, snapshot any coalesced pointer
+                    // position into the reliable stream so clicks land on the exact pixel.
+                    if matches!(
+                        msg,
+                        WireMessage::Button { .. } | WireMessage::Scroll { .. }
+                    ) {
+                        if let Ok(mut slot) = pointer_box_cb.lock() {
+                            if let Some(p) = slot.take() {
+                                let _ = wire_tx_cb.try_send(WireMessage::PointerMove {
+                                    epoch: p.epoch,
+                                    x: p.x,
+                                    y: p.y,
+                                    dx: p.dx,
+                                    dy: p.dy,
+                                });
+                            }
+                        }
+                    }
                     let _ = wire_tx_cb.try_send(msg);
                 }
                 RouterOutput::FocusChanged { remote, epoch } => {
@@ -252,6 +313,10 @@ async fn run_windows_host(
             std::process::exit(0);
         }
     });
+
+    // Cap pointer datagram rate at ~250 Hz (4 ms) during continuous bursts so 1000Hz+ mice
+    // never flood Wi-Fi or macOS WindowServer, while idle moves fire with 0 ms delay.
+    const MIN_POINTER_INTERVAL: Duration = Duration::from_millis(4);
 
     loop {
         let target_addr = match peer_override {
@@ -298,25 +363,78 @@ async fn run_windows_host(
 
         // Drain stale queued messages from any previous session.
         while wire_rx.try_recv().is_ok() {}
+        if let Ok(mut slot) = pointer_box.lock() {
+            *slot = None;
+        }
         {
             let mut guard = router.lock().unwrap_or_else(|e| e.into_inner());
             guard.on_peer_connected(mac_geom);
         }
 
         let mut ping_interval = tokio::time::interval(Duration::from_millis(500));
-        let mut seq = 0u64;
+        let mut ping_seq = 0u64;
+        let mut pointer_seq = 0u64;
+        let mut last_pointer_sent = tokio::time::Instant::now() - MIN_POINTER_INTERVAL;
+        let pacing_sleep = tokio::time::sleep(Duration::from_secs(86400));
+        tokio::pin!(pacing_sleep);
+        let mut pacing_armed = false;
 
         loop {
             tokio::select! {
+                biased;
                 Some(msg) = wire_rx.recv() => {
                     if let Err(e) = channel.send_msg(&msg).await {
                         warn!("Send failed (disconnecting): {e:#}");
                         break;
                     }
                 }
+                _ = pointer_notify.notified(), if !pacing_armed => {
+                    let now = tokio::time::Instant::now();
+                    let elapsed = now.saturating_duration_since(last_pointer_sent);
+                    if elapsed >= MIN_POINTER_INTERVAL {
+                        if let Some(p) = pointer_box.lock().ok().and_then(|mut g| g.take()) {
+                            pointer_seq += 1;
+                            let dgram = PointerDatagram {
+                                epoch: p.epoch,
+                                seq: pointer_seq,
+                                x: p.x as f32,
+                                y: p.y as f32,
+                                dx: p.dx as f32,
+                                dy: p.dy as f32,
+                            };
+                            if let Err(e) = channel.send_pointer_datagram(&dgram) {
+                                warn!("Pointer datagram send failed: {e:#}");
+                                break;
+                            }
+                            last_pointer_sent = now;
+                        }
+                    } else {
+                        pacing_sleep.as_mut().reset(last_pointer_sent + MIN_POINTER_INTERVAL);
+                        pacing_armed = true;
+                    }
+                }
+                _ = &mut pacing_sleep, if pacing_armed => {
+                    pacing_armed = false;
+                    if let Some(p) = pointer_box.lock().ok().and_then(|mut g| g.take()) {
+                        pointer_seq += 1;
+                        let dgram = PointerDatagram {
+                            epoch: p.epoch,
+                            seq: pointer_seq,
+                            x: p.x as f32,
+                            y: p.y as f32,
+                            dx: p.dx as f32,
+                            dy: p.dy as f32,
+                        };
+                        if let Err(e) = channel.send_pointer_datagram(&dgram) {
+                            warn!("Pointer datagram send failed: {e:#}");
+                            break;
+                        }
+                        last_pointer_sent = tokio::time::Instant::now();
+                    }
+                }
                 _ = ping_interval.tick() => {
-                    seq += 1;
-                    if let Err(e) = channel.send_msg(&WireMessage::Ping { seq }).await {
+                    ping_seq += 1;
+                    if let Err(e) = channel.send_msg(&WireMessage::Ping { seq: ping_seq }).await {
                         warn!("Heartbeat send failed: {e:#}");
                         break;
                     }
@@ -356,9 +474,20 @@ async fn run_windows_host(
 
 #[cfg(target_os = "macos")]
 async fn run_macos_receiver(port: u16, pin: Option<String>, natural_scroll: bool) -> Result<()> {
+    use std::collections::VecDeque;
+    use std::sync::{Arc, Condvar, Mutex};
     use mylink_input::macos::{MacInjector, enumerate_displays, is_accessibility_trusted};
     use mylink_protocol::WireMessage;
     use rand::Rng;
+
+    #[derive(Default)]
+    struct InjectorInbox {
+        discrete: VecDeque<WireMessage>,
+        /// Latest coalesced pointer position (x, y) + accumulated (dx, dy).
+        pending_move: Option<(f64, f64, f64, f64)>,
+        release_all: bool,
+        shutdown: bool,
+    }
 
     let pin = pin.unwrap_or_else(|| format!("{:06}", rand::thread_rng().gen_range(0..1_000_000u32)));
 
@@ -388,7 +517,59 @@ async fn run_macos_receiver(port: u16, pin: Option<String>, natural_scroll: bool
     };
 
     let (endpoint, cert_sha256) = mylink_net::bind_receiver_endpoint(port)?;
+
+    // Dedicated OS injection thread decoupled from QUIC network I/O.
+    // Coalesces any backlogged PointerMove datagrams so WindowServer never falls behind!
     let mut injector = MacInjector::new(natural_scroll)?;
+    let inbox = Arc::new((Mutex::new(InjectorInbox::default()), Condvar::new()));
+    let inbox_worker = inbox.clone();
+    std::thread::Builder::new()
+        .name("mylink-mac-inject".into())
+        .spawn(move || {
+            let (lock, cvar) = &*inbox_worker;
+            loop {
+                let (discrete_batch, pending_move, do_release, shutdown) = {
+                    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    while guard.discrete.is_empty()
+                        && guard.pending_move.is_none()
+                        && !guard.release_all
+                        && !guard.shutdown
+                    {
+                        guard = cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
+                    }
+                    let discrete_batch: Vec<WireMessage> = guard.discrete.drain(..).collect();
+                    let pending_move = guard.pending_move.take();
+                    let do_release = std::mem::take(&mut guard.release_all);
+                    let shutdown = guard.shutdown;
+                    (discrete_batch, pending_move, do_release, shutdown)
+                };
+
+                for msg in discrete_batch {
+                    match msg {
+                        WireMessage::FocusEnter { x, y, .. } => injector.focus_enter(x, y),
+                        WireMessage::FocusLeave { .. } => injector.release_all(),
+                        WireMessage::PointerMove { x, y, dx, dy, .. } => {
+                            injector.move_pointer(x, y, dx, dy);
+                        }
+                        WireMessage::Button {
+                            button, pressed, ..
+                        } => injector.button(button, pressed),
+                        WireMessage::Scroll { dx, dy, .. } => injector.scroll(dx, dy),
+                        WireMessage::Key { code, pressed, .. } => injector.key(code, pressed),
+                        _ => {}
+                    }
+                }
+                if let Some((x, y, dx, dy)) = pending_move {
+                    injector.move_pointer(x, y, dx, dy);
+                }
+                if do_release {
+                    injector.release_all();
+                }
+                if shutdown {
+                    break;
+                }
+            }
+        })?;
 
     info!("=========================================================");
     info!("MyLink macOS Receiver listening on UDP port {port}");
@@ -419,42 +600,93 @@ async fn run_macos_receiver(port: u16, pin: Option<String>, natural_scroll: bool
         };
 
         info!("Session active with Windows host '{}'", channel.peer_name);
+        let mut min_epoch = 1u64;
+        let mut last_dgram_seq = 0u64;
+        let conn_dgram = channel.conn.clone();
+
         loop {
-            match channel.recv_msg().await {
-                Ok(WireMessage::FocusEnter { x, y, .. }) => {
-                    injector.focus_enter(x, y);
-                }
-                Ok(WireMessage::FocusLeave { .. }) => {
-                    injector.release_all();
-                }
-                Ok(WireMessage::PointerMove { x, y, dx, dy, .. }) => {
-                    injector.move_pointer(x, y, dx, dy);
-                }
-                Ok(WireMessage::Button {
-                    button, pressed, ..
-                }) => {
-                    injector.button(button, pressed);
-                }
-                Ok(WireMessage::Scroll { dx, dy, .. }) => {
-                    injector.scroll(dx, dy);
-                }
-                Ok(WireMessage::Key { code, pressed, .. }) => {
-                    injector.key(code, pressed);
-                }
-                Ok(WireMessage::Ping { seq }) => {
-                    if let Err(e) = channel.send_msg(&WireMessage::Pong { seq }).await {
-                        warn!("Pong send failed: {e:#}");
-                        break;
+            tokio::select! {
+                dgram_res = conn_dgram.read_datagram() => {
+                    match dgram_res {
+                        Ok(bytes) => {
+                            if let Some(dg) = mylink_protocol::PointerDatagram::decode(&bytes) {
+                                if dg.epoch >= min_epoch && dg.seq > last_dgram_seq {
+                                    last_dgram_seq = dg.seq;
+                                    let (lock, cvar) = &*inbox;
+                                    if let Ok(mut g) = lock.lock() {
+                                        match g.pending_move.as_mut() {
+                                            Some(m) => {
+                                                m.0 = dg.x as f64;
+                                                m.1 = dg.y as f64;
+                                                m.2 += dg.dx as f64;
+                                                m.3 += dg.dy as f64;
+                                            }
+                                            None => {
+                                                g.pending_move = Some((
+                                                    dg.x as f64,
+                                                    dg.y as f64,
+                                                    dg.dx as f64,
+                                                    dg.dy as f64,
+                                                ));
+                                            }
+                                        }
+                                        cvar.notify_one();
+                                    }
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            warn!("Datagram channel closed: {e:#}");
+                            break;
+                        }
                     }
                 }
-                Ok(_) => {}
-                Err(e) => {
-                    warn!("Host disconnected: {e:#}");
-                    break;
+                msg_res = channel.recv_msg() => {
+                    match msg_res {
+                        Ok(WireMessage::Ping { seq }) => {
+                            if let Err(e) = channel.send_msg(&WireMessage::Pong { seq }).await {
+                                warn!("Pong send failed: {e:#}");
+                                break;
+                            }
+                        }
+                        Ok(msg) => {
+                            match &msg {
+                                WireMessage::FocusEnter { epoch, .. } => {
+                                    min_epoch = *epoch;
+                                    last_dgram_seq = 0;
+                                }
+                                WireMessage::FocusLeave { epoch } => {
+                                    // Reject any late in-flight UDP datagrams from the previous focus epoch.
+                                    min_epoch = epoch.saturating_add(1);
+                                }
+                                _ => {}
+                            }
+                            let (lock, cvar) = &*inbox;
+                            if let Ok(mut g) = lock.lock() {
+                                // Clear any stale coalesced move when a FocusLeave arrives.
+                                if matches!(msg, WireMessage::FocusLeave { .. }) {
+                                    g.pending_move = None;
+                                }
+                                g.discrete.push_back(msg);
+                                cvar.notify_one();
+                            }
+                        }
+                        Err(e) => {
+                            warn!("Host disconnected: {e:#}");
+                            break;
+                        }
+                    }
                 }
             }
         }
-        injector.release_all();
+
+        let (lock, cvar) = &*inbox;
+        if let Ok(mut g) = lock.lock() {
+            g.pending_move = None;
+            g.discrete.clear();
+            g.release_all = true;
+            cvar.notify_one();
+        }
         info!("Released all remote keys/buttons. Waiting for Windows host to reconnect...");
     }
 }
