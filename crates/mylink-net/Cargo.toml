@@ -1,0 +1,19 @@
+[package]
+name = "mylink-net"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+mylink-core.workspace = true
+mylink-protocol.workspace = true
+anyhow.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+quinn.workspace = true
+rustls.workspace = true
+rcgen.workspace = true
+sha2.workspace = true
+mdns-sd.workspace = true
+gethostname.workspace = true

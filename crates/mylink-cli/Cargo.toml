@@ -1,0 +1,25 @@
+[package]
+name = "mylink-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "mylink"
+path = "src/main.rs"
+
+[dependencies]
+mylink-core.workspace = true
+mylink-protocol.workspace = true
+mylink-router.workspace = true
+mylink-net.workspace = true
+mylink-input.workspace = true
+
+anyhow.workspace = true
+clap.workspace = true
+tokio.workspace = true
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+rand.workspace = true

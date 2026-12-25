@@ -1,0 +1,45 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/mylink-core",
+    "crates/mylink-protocol",
+    "crates/mylink-router",
+    "crates/mylink-net",
+    "crates/mylink-input",
+    "crates/mylink-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+mylink-core = { path = "crates/mylink-core" }
+mylink-protocol = { path = "crates/mylink-protocol" }
+mylink-router = { path = "crates/mylink-router" }
+mylink-net = { path = "crates/mylink-net" }
+mylink-input = { path = "crates/mylink-input" }
+
+anyhow = "1"
+thiserror = "2"
+serde = { version = "1", features = ["derive"] }
+postcard = { version = "1", features = ["alloc"] }
+tokio = { version = "1", features = ["full"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+clap = { version = "4.5", features = ["derive"] }
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+rcgen = { version = "0.13", default-features = false, features = ["ring", "pem"] }
+sha2 = "0.10"
+hmac = "0.12"
+rand = "0.8"
+mdns-sd = "0.13"
+crossbeam-channel = "0.5"
+gethostname = "0.5"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

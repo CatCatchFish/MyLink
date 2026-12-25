@@ -1,0 +1,461 @@
+//! macOS Receiver input injection (`CGEventPost`), display enumeration (`CGGetActiveDisplayList`),
+//! Accessibility permission check, click-count tracking, and anti-stuck-key cleanup.
+
+use std::collections::HashSet;
+use std::ffi::c_void;
+use std::time::{Duration, Instant};
+
+use anyhow::{Result, bail};
+use mylink_core::{DesktopGeometry, DisplayInfo, KeyCode, MouseButton, Point, Rect};
+use tracing::{debug, warn};
+
+use crate::keymap;
+
+type CGEventRef = *mut c_void;
+type CGEventSourceRef = *mut c_void;
+type CGDirectDisplayID = u32;
+type CGEventType = u32;
+type CGMouseButton = u32;
+type CGEventTapLocation = u32;
+type CGEventField = u32;
+type CGScrollEventUnit = u32;
+type CGEventFlags = u64;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+struct CGPoint {
+    x: f64,
+    y: f64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+struct CGSize {
+    width: f64,
+    height: f64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+struct CGRect {
+    origin: CGPoint,
+    size: CGSize,
+}
+
+const K_CG_EVENT_SOURCE_STATE_HID_SYSTEM: i32 = 1;
+const K_CG_HID_EVENT_TAP: CGEventTapLocation = 0;
+
+// CGEventType constants
+const K_CG_EVENT_LEFT_MOUSE_DOWN: CGEventType = 1;
+const K_CG_EVENT_LEFT_MOUSE_UP: CGEventType = 2;
+const K_CG_EVENT_RIGHT_MOUSE_DOWN: CGEventType = 3;
+const K_CG_EVENT_RIGHT_MOUSE_UP: CGEventType = 4;
+const K_CG_EVENT_MOUSE_MOVED: CGEventType = 5;
+const K_CG_EVENT_LEFT_MOUSE_DRAGGED: CGEventType = 6;
+const K_CG_EVENT_RIGHT_MOUSE_DRAGGED: CGEventType = 7;
+const K_CG_EVENT_FLAGS_CHANGED: CGEventType = 12;
+const K_CG_EVENT_OTHER_MOUSE_DOWN: CGEventType = 25;
+const K_CG_EVENT_OTHER_MOUSE_UP: CGEventType = 26;
+const K_CG_EVENT_OTHER_MOUSE_DRAGGED: CGEventType = 27;
+
+// CGEventField constants
+const K_CG_MOUSE_EVENT_NUMBER: CGEventField = 0;
+const K_CG_MOUSE_EVENT_CLICK_STATE: CGEventField = 1;
+const K_CG_MOUSE_EVENT_BUTTON_NUMBER: CGEventField = 3;
+const K_CG_MOUSE_EVENT_DELTA_X: CGEventField = 4;
+const K_CG_MOUSE_EVENT_DELTA_Y: CGEventField = 5;
+const K_CG_EVENT_SOURCE_USER_DATA: CGEventField = 42;
+
+// CGScrollEventUnit
+const K_CG_SCROLL_EVENT_UNIT_PIXEL: CGScrollEventUnit = 0;
+
+// Modifier flags + device-specific left/right bits
+const FLAG_ALPHA_SHIFT: CGEventFlags = 0x0001_0000;
+const FLAG_SHIFT: CGEventFlags = 0x0002_0000;
+const FLAG_CONTROL: CGEventFlags = 0x0004_0000;
+const FLAG_ALTERNATE: CGEventFlags = 0x0008_0000;
+const FLAG_COMMAND: CGEventFlags = 0x0010_0000;
+
+const DEV_LCTL: CGEventFlags = 0x0000_0001;
+const DEV_LSHIFT: CGEventFlags = 0x0000_0002;
+const DEV_RSHIFT: CGEventFlags = 0x0000_0004;
+const DEV_LCMD: CGEventFlags = 0x0000_0008;
+const DEV_RCMD: CGEventFlags = 0x0000_0010;
+const DEV_LALT: CGEventFlags = 0x0000_0020;
+const DEV_RALT: CGEventFlags = 0x0000_0040;
+const DEV_RCTL: CGEventFlags = 0x0000_2000;
+
+const MYLINK_USER_DATA: i64 = 0x4D59_4C4B;
+
+#[link(name = "CoreGraphics", kind = "framework")]
+extern "C" {
+    fn CGGetActiveDisplayList(
+        max_displays: u32,
+        active_displays: *mut CGDirectDisplayID,
+        display_count: *mut u32,
+    ) -> i32;
+    fn CGDisplayBounds(display: CGDirectDisplayID) -> CGRect;
+    fn CGDisplayIsMain(display: CGDirectDisplayID) -> bool;
+    fn CGDisplayPixelsWide(display: CGDirectDisplayID) -> usize;
+
+    fn CGEventSourceCreate(state_id: i32) -> CGEventSourceRef;
+    fn CGEventSourceSetLocalEventsSuppressionInterval(source: CGEventSourceRef, seconds: f64);
+
+    fn CGEventCreateMouseEvent(
+        source: CGEventSourceRef,
+        mouse_type: CGEventType,
+        mouse_cursor_position: CGPoint,
+        mouse_button: CGMouseButton,
+    ) -> CGEventRef;
+    fn CGEventCreateKeyboardEvent(
+        source: CGEventSourceRef,
+        virtual_key: u16,
+        key_down: bool,
+    ) -> CGEventRef;
+    fn CGEventCreateScrollWheelEvent2(
+        source: CGEventSourceRef,
+        units: CGScrollEventUnit,
+        wheel_count: u32,
+        wheel1: i32,
+        wheel2: i32,
+        wheel3: i32,
+    ) -> CGEventRef;
+    fn CGEventSetType(event: CGEventRef, event_type: CGEventType);
+    fn CGEventSetFlags(event: CGEventRef, flags: CGEventFlags);
+    fn CGEventSetIntegerValueField(event: CGEventRef, field: CGEventField, value: i64);
+    fn CGEventPost(tap: CGEventTapLocation, event: CGEventRef);
+}
+
+#[link(name = "CoreFoundation", kind = "framework")]
+extern "C" {
+    fn CFRelease(cf: *const c_void);
+}
+
+#[link(name = "ApplicationServices", kind = "framework")]
+extern "C" {
+    fn AXIsProcessTrusted() -> bool;
+}
+
+/// Checks whether the macOS process has Accessibility permissions required for `CGEventPost`.
+pub fn is_accessibility_trusted() -> bool {
+    unsafe { AXIsProcessTrusted() }
+}
+
+/// Enumerates all active macOS displays in Quartz logical points.
+pub fn enumerate_displays() -> Result<DesktopGeometry> {
+    let mut ids = [0u32; 16];
+    let mut count = 0u32;
+    let err = unsafe { CGGetActiveDisplayList(ids.len() as u32, ids.as_mut_ptr(), &mut count) };
+    if err != 0 || count == 0 {
+        bail!("CGGetActiveDisplayList failed with code {err}");
+    }
+    let mut displays = Vec::with_capacity(count as usize);
+    for &id in &ids[..count as usize] {
+        let bounds = unsafe { CGDisplayBounds(id) };
+        let is_primary = unsafe { CGDisplayIsMain(id) };
+        let px_w = unsafe { CGDisplayPixelsWide(id) } as f64;
+        let scale = if bounds.size.width > 0.0 {
+            (px_w / bounds.size.width).max(1.0)
+        } else {
+            1.0
+        };
+        displays.push(DisplayInfo {
+            id: format!("display-{id}"),
+            name: if is_primary {
+                format!("Main Display ({id})")
+            } else {
+                format!("Display {id}")
+            },
+            bounds: Rect::new(
+                bounds.origin.x,
+                bounds.origin.y,
+                bounds.size.width,
+                bounds.size.height,
+            ),
+            scale_factor: scale,
+            is_primary,
+        });
+    }
+    Ok(DesktopGeometry::new(displays))
+}
+
+/// Stateful macOS input injector for the Receiver.
+pub struct MacInjector {
+    source: CGEventSourceRef,
+    cursor: Point,
+    natural_scroll: bool,
+    held_keys: HashSet<KeyCode>,
+    held_buttons: HashSet<MouseButton>,
+    caps_lock: bool,
+    last_click: Option<(MouseButton, Point, Instant, i64)>,
+    scroll_acc_x: f64,
+    scroll_acc_y: f64,
+    delta_acc_x: f64,
+    delta_acc_y: f64,
+    event_number: i64,
+}
+
+// SAFETY: `MacInjector` is owned by a single task/thread at a time; CGEventSourceRef is thread-safe.
+unsafe impl Send for MacInjector {}
+
+impl MacInjector {
+    pub fn new(natural_scroll: bool) -> Result<Self> {
+        if !is_accessibility_trusted() {
+            warn!(
+                "macOS Accessibility permission NOT granted! Go to System Settings -> Privacy & Security -> Accessibility and allow this terminal / binary."
+            );
+        }
+        let source = unsafe { CGEventSourceCreate(K_CG_EVENT_SOURCE_STATE_HID_SYSTEM) };
+        if source.is_null() {
+            bail!("CGEventSourceCreate returned null");
+        }
+        unsafe {
+            CGEventSourceSetLocalEventsSuppressionInterval(source, 0.0);
+        }
+        Ok(Self {
+            source,
+            cursor: Point::new(100.0, 100.0),
+            natural_scroll,
+            held_keys: HashSet::new(),
+            held_buttons: HashSet::new(),
+            caps_lock: false,
+            last_click: None,
+            scroll_acc_x: 0.0,
+            scroll_acc_y: 0.0,
+            delta_acc_x: 0.0,
+            delta_acc_y: 0.0,
+            event_number: 1,
+        })
+    }
+
+    pub fn focus_enter(&mut self, x: f64, y: f64) {
+        self.delta_acc_x = 0.0;
+        self.delta_acc_y = 0.0;
+        self.scroll_acc_x = 0.0;
+        self.scroll_acc_y = 0.0;
+        self.move_pointer(x, y, 0.0, 0.0);
+    }
+
+    pub fn move_pointer(&mut self, x: f64, y: f64, dx: f64, dy: f64) {
+        self.cursor = Point::new(x, y);
+        let pt = quartz_point(x, y);
+
+        let (ev_type, btn) = if self.held_buttons.contains(&MouseButton::Left) {
+            (K_CG_EVENT_LEFT_MOUSE_DRAGGED, 0)
+        } else if self.held_buttons.contains(&MouseButton::Right) {
+            (K_CG_EVENT_RIGHT_MOUSE_DRAGGED, 1)
+        } else if let Some(&other) = self.held_buttons.iter().next() {
+            (K_CG_EVENT_OTHER_MOUSE_DRAGGED, mouse_button_num(other))
+        } else {
+            (K_CG_EVENT_MOUSE_MOVED, 0)
+        };
+
+        self.delta_acc_x += dx;
+        self.delta_acc_y += dy;
+        let ix = self.delta_acc_x.trunc() as i64;
+        let iy = self.delta_acc_y.trunc() as i64;
+        self.delta_acc_x -= ix as f64;
+        self.delta_acc_y -= iy as f64;
+
+        let ev = unsafe { CGEventCreateMouseEvent(self.source, ev_type, pt, btn) };
+        if ev.is_null() {
+            return;
+        }
+        unsafe {
+            CGEventSetFlags(ev, self.current_flags());
+            CGEventSetIntegerValueField(ev, K_CG_MOUSE_EVENT_DELTA_X, ix);
+            CGEventSetIntegerValueField(ev, K_CG_MOUSE_EVENT_DELTA_Y, iy);
+            CGEventSetIntegerValueField(ev, K_CG_EVENT_SOURCE_USER_DATA, MYLINK_USER_DATA);
+            CGEventPost(K_CG_HID_EVENT_TAP, ev);
+            CFRelease(ev);
+        }
+    }
+
+    pub fn button(&mut self, button: MouseButton, pressed: bool) {
+        let pt = quartz_point(self.cursor.x, self.cursor.y);
+        let btn_num = mouse_button_num(button);
+
+        let click_state = if pressed {
+            self.held_buttons.insert(button);
+            let now = Instant::now();
+            let count = match self.last_click {
+                Some((prev_btn, prev_pt, prev_time, prev_count))
+                    if prev_btn == button
+                        && now.duration_since(prev_time) <= Duration::from_millis(500)
+                        && (prev_pt.x - self.cursor.x).abs() <= 4.0
+                        && (prev_pt.y - self.cursor.y).abs() <= 4.0 =>
+                {
+                    (prev_count % 3) + 1
+                }
+                _ => 1,
+            };
+            self.last_click = Some((button, self.cursor, now, count));
+            count
+        } else {
+            self.held_buttons.remove(&button);
+            self.last_click
+                .filter(|(b, _, _, _)| *b == button)
+                .map(|(_, _, _, c)| c)
+                .unwrap_or(1)
+        };
+
+        let ev_type = match (button, pressed) {
+            (MouseButton::Left, true) => K_CG_EVENT_LEFT_MOUSE_DOWN,
+            (MouseButton::Left, false) => K_CG_EVENT_LEFT_MOUSE_UP,
+            (MouseButton::Right, true) => K_CG_EVENT_RIGHT_MOUSE_DOWN,
+            (MouseButton::Right, false) => K_CG_EVENT_RIGHT_MOUSE_UP,
+            (_, true) => K_CG_EVENT_OTHER_MOUSE_DOWN,
+            (_, false) => K_CG_EVENT_OTHER_MOUSE_UP,
+        };
+
+        let ev = unsafe { CGEventCreateMouseEvent(self.source, ev_type, pt, btn_num) };
+        if ev.is_null() {
+            return;
+        }
+        self.event_number += 1;
+        unsafe {
+            CGEventSetFlags(ev, self.current_flags());
+            CGEventSetIntegerValueField(ev, K_CG_MOUSE_EVENT_CLICK_STATE, click_state);
+            CGEventSetIntegerValueField(ev, K_CG_MOUSE_EVENT_NUMBER, self.event_number);
+            if btn_num >= 2 {
+                CGEventSetIntegerValueField(ev, K_CG_MOUSE_EVENT_BUTTON_NUMBER, btn_num as i64);
+            }
+            CGEventSetIntegerValueField(ev, K_CG_EVENT_SOURCE_USER_DATA, MYLINK_USER_DATA);
+            CGEventPost(K_CG_HID_EVENT_TAP, ev);
+            CFRelease(ev);
+        }
+    }
+
+    pub fn scroll(&mut self, dx: f64, dy: f64) {
+        // Convert wheel notches into smooth pixels (~36 px per notch).
+        let sign = if self.natural_scroll { -1.0 } else { 1.0 };
+        self.scroll_acc_x += dx * 36.0 * sign;
+        self.scroll_acc_y += dy * 36.0 * sign;
+        let ix = self.scroll_acc_x.trunc() as i32;
+        let iy = self.scroll_acc_y.trunc() as i32;
+        if ix == 0 && iy == 0 {
+            return;
+        }
+        self.scroll_acc_x -= ix as f64;
+        self.scroll_acc_y -= iy as f64;
+
+        let ev = unsafe {
+            CGEventCreateScrollWheelEvent2(
+                self.source,
+                K_CG_SCROLL_EVENT_UNIT_PIXEL,
+                2,
+                iy,
+                ix,
+                0,
+            )
+        };
+        if ev.is_null() {
+            return;
+        }
+        unsafe {
+            CGEventSetFlags(ev, self.current_flags());
+            CGEventSetIntegerValueField(ev, K_CG_EVENT_SOURCE_USER_DATA, MYLINK_USER_DATA);
+            CGEventPost(K_CG_HID_EVENT_TAP, ev);
+            CFRelease(ev);
+        }
+    }
+
+    pub fn key(&mut self, code: KeyCode, pressed: bool) {
+        if code == KeyCode::CAPS_LOCK {
+            if pressed {
+                self.caps_lock = !self.caps_lock;
+            }
+        }
+        if pressed {
+            self.held_keys.insert(code);
+        } else {
+            self.held_keys.remove(&code);
+        }
+
+        let Some(mac_vk) = keymap::hid_to_mac_vk(code) else {
+            debug!("unmapped HID key for macOS: {:?}", code);
+            return;
+        };
+
+        let is_mod = code.is_modifier() || code == KeyCode::CAPS_LOCK;
+        let ev = unsafe { CGEventCreateKeyboardEvent(self.source, mac_vk, pressed) };
+        if ev.is_null() {
+            return;
+        }
+        unsafe {
+            if is_mod {
+                CGEventSetType(ev, K_CG_EVENT_FLAGS_CHANGED);
+            }
+            CGEventSetFlags(ev, self.current_flags());
+            CGEventSetIntegerValueField(ev, K_CG_EVENT_SOURCE_USER_DATA, MYLINK_USER_DATA);
+            CGEventPost(K_CG_HID_EVENT_TAP, ev);
+            CFRelease(ev);
+        }
+    }
+
+    /// Releases every key and mouse button currently held remotely (anti-stuck-keys).
+    pub fn release_all(&mut self) {
+        let keys: Vec<KeyCode> = self.held_keys.iter().copied().collect();
+        for k in keys {
+            if k != KeyCode::CAPS_LOCK {
+                self.key(k, false);
+            }
+        }
+        self.held_keys.clear();
+
+        let buttons: Vec<MouseButton> = self.held_buttons.iter().copied().collect();
+        for b in buttons {
+            self.button(b, false);
+        }
+        self.held_buttons.clear();
+    }
+
+    fn current_flags(&self) -> CGEventFlags {
+        let mut flags: CGEventFlags = 0;
+        if self.caps_lock {
+            flags |= FLAG_ALPHA_SHIFT;
+        }
+        for &k in &self.held_keys {
+            match k {
+                KeyCode::LEFT_CTRL => flags |= FLAG_CONTROL | DEV_LCTL,
+                KeyCode::RIGHT_CTRL => flags |= FLAG_CONTROL | DEV_RCTL,
+                KeyCode::LEFT_SHIFT => flags |= FLAG_SHIFT | DEV_LSHIFT,
+                KeyCode::RIGHT_SHIFT => flags |= FLAG_SHIFT | DEV_RSHIFT,
+                KeyCode::LEFT_ALT => flags |= FLAG_ALTERNATE | DEV_LALT,
+                KeyCode::RIGHT_ALT => flags |= FLAG_ALTERNATE | DEV_RALT,
+                KeyCode::LEFT_GUI => flags |= FLAG_COMMAND | DEV_LCMD,
+                KeyCode::RIGHT_GUI => flags |= FLAG_COMMAND | DEV_RCMD,
+                _ => {}
+            }
+        }
+        flags
+    }
+}
+
+impl Drop for MacInjector {
+    fn drop(&mut self) {
+        self.release_all();
+        if !self.source.is_null() {
+            unsafe { CFRelease(self.source) };
+        }
+    }
+}
+
+/// Floor coordinates to f32 precision so WindowServer never rounds right/bottom edge out of bounds.
+fn quartz_point(x: f64, y: f64) -> CGPoint {
+    CGPoint {
+        x: (x as f32).floor() as f64,
+        y: (y as f32).floor() as f64,
+    }
+}
+
+fn mouse_button_num(btn: MouseButton) -> CGMouseButton {
+    match btn {
+        MouseButton::Left => 0,
+        MouseButton::Right => 1,
+        MouseButton::Middle => 2,
+        MouseButton::Back => 3,
+        MouseButton::Forward => 4,
+        MouseButton::Other(n) => n as u32,
+    }
+}

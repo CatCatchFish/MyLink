@@ -1,0 +1,13 @@
+[package]
+name = "mylink-protocol"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+mylink-core.workspace = true
+serde.workspace = true
+postcard.workspace = true
+hmac.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
