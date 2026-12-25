@@ -26,6 +26,11 @@ tray-icon = "0.20.1"
 
 [target.'cfg(windows)'.dependencies]
 mylink-router.workspace = true
+raw-window-handle = "0.6"
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_UI_WindowsAndMessaging",
+] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 rand.workspace = true

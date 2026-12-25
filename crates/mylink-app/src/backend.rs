@@ -1,6 +1,7 @@
 //! Background Tokio service controller for Windows Host and macOS Receiver.
 
 use std::net::UdpSocket;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use mylink_core::DisplayInfo;
@@ -47,12 +48,13 @@ pub struct ServiceController {
     runtime: tokio::runtime::Runtime,
     status: Arc<Mutex<StatusSnapshot>>,
     router: Arc<Mutex<Option<Arc<Mutex<mylink_router::HostRouter>>>>>,
+    clipboard_enabled: Arc<AtomicBool>,
     stop_tx: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
 }
 
 #[cfg(windows)]
 impl ServiceController {
-    pub fn new() -> anyhow::Result<Self> {
+    pub fn new(clipboard_sync: bool) -> anyhow::Result<Self> {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
@@ -71,6 +73,7 @@ impl ServiceController {
             runtime,
             status: Arc::new(Mutex::new(status)),
             router: Arc::new(Mutex::new(None)),
+            clipboard_enabled: Arc::new(AtomicBool::new(clipboard_sync)),
             stop_tx: Mutex::new(None),
         })
     }
@@ -84,6 +87,8 @@ impl ServiceController {
     }
 
     pub fn apply_live_config(&self, cfg: &AppConfig) {
+        self.clipboard_enabled
+            .store(cfg.clipboard_sync, Ordering::Release);
         if let Some(router) = self.router.lock().unwrap().as_ref() {
             router.lock().unwrap().update_config(cfg.to_router_config());
         }
@@ -160,12 +165,15 @@ impl ServiceController {
 
         let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
         *self.stop_tx.lock().unwrap() = Some(stop_tx);
+        self.clipboard_enabled
+            .store(cfg.clipboard_sync, Ordering::Release);
 
         let status = self.status.clone();
         let router_slot = self.router.clone();
+        let clipboard_enabled = self.clipboard_enabled.clone();
 
         self.runtime.spawn(async move {
-            use mylink_cli::{session, InputQueue};
+            use mylink_cli::{session, ClipboardSync, InputQueue};
             use mylink_input::windows::WinHostCapture;
             use mylink_input::HostCapture;
             use mylink_router::RouterOutput;
@@ -299,20 +307,31 @@ impl ServiceController {
                 queue.reset(false);
                 router.lock().unwrap().on_peer_connected(mac_geom);
 
+                let (clip_tx, clip_rx) = tokio::sync::mpsc::channel(4);
+                let clip_sync = ClipboardSync::start(clipboard_enabled.clone(), clip_tx);
+
                 let mut stopped = false;
                 let result = tokio::select! {
                     _ = &mut stop_rx => {
                         stopped = true;
                         Ok(())
                     }
-                    res = session::host(channel, &queue, batch, |geom| {
-                        if let Ok(mut st) = status.lock() {
-                            st.mac_displays = geom.displays.clone();
-                        }
-                        router.lock().unwrap().update_mac_geometry(geom);
-                    }) => res,
+                    res = session::host(
+                        channel,
+                        &queue,
+                        batch,
+                        clip_rx,
+                        |geom| {
+                            if let Ok(mut st) = status.lock() {
+                                st.mac_displays = geom.displays.clone();
+                            }
+                            router.lock().unwrap().update_mac_geometry(geom);
+                        },
+                        |text| clip_sync.apply_remote(text),
+                    ) => res,
                     _ = overflow.notified() => Err(anyhow::anyhow!("输入队列饱和或捕获模式切换失败")),
                 };
+                drop(clip_sync);
 
                 let outputs = {
                     let mut guard = router.lock().unwrap_or_else(|e| e.into_inner());
@@ -369,12 +388,13 @@ impl Drop for ServiceController {
 pub struct ServiceController {
     runtime: tokio::runtime::Runtime,
     status: Arc<Mutex<StatusSnapshot>>,
+    clipboard_enabled: Arc<AtomicBool>,
     stop_tx: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
 }
 
 #[cfg(target_os = "macos")]
 impl ServiceController {
-    pub fn new() -> anyhow::Result<Self> {
+    pub fn new(clipboard_sync: bool) -> anyhow::Result<Self> {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
@@ -393,6 +413,7 @@ impl ServiceController {
         Ok(Self {
             runtime,
             status: Arc::new(Mutex::new(status)),
+            clipboard_enabled: Arc::new(AtomicBool::new(clipboard_sync)),
             stop_tx: Mutex::new(None),
         })
     }
@@ -407,7 +428,10 @@ impl ServiceController {
         self.status.lock().unwrap().running
     }
 
-    pub fn apply_live_config(&self, _cfg: &AppConfig) {}
+    pub fn apply_live_config(&self, cfg: &AppConfig) {
+        self.clipboard_enabled
+            .store(cfg.clipboard_sync, Ordering::Release);
+    }
 
     pub fn stop(&self) {
         if let Some(tx) = self.stop_tx.lock().unwrap().take() {
@@ -445,13 +469,16 @@ impl ServiceController {
 
         let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
         *self.stop_tx.lock().unwrap() = Some(stop_tx);
+        self.clipboard_enabled
+            .store(cfg.clipboard_sync, Ordering::Release);
 
         let status = self.status.clone();
+        let clipboard_enabled = self.clipboard_enabled.clone();
         let natural_scroll = cfg.natural_scroll;
         let smooth_ms = cfg.smooth_mode.to_option();
 
         self.runtime.spawn(async move {
-            use mylink_cli::{motion, session, InputQueue};
+            use mylink_cli::{motion, session, ClipboardSync, InputQueue};
             use mylink_input::macos::{enumerate_displays, MacInjector};
             use mylink_protocol::WireMessage;
             use std::time::Duration;
@@ -600,12 +627,24 @@ impl ServiceController {
 
                 let queue = inbox.clone();
                 let st_err = status.clone();
+                let clip_flag = clipboard_enabled.clone();
                 sessions.spawn(async move {
-                    if let Err(e) = session::receiver(channel, &queue, session::LIVENESS).await {
+                    let (clip_tx, clip_rx) = tokio::sync::mpsc::channel(4);
+                    let clip_sync = ClipboardSync::start(clip_flag, clip_tx);
+                    if let Err(e) = session::receiver(
+                        channel,
+                        &queue,
+                        session::LIVENESS,
+                        clip_rx,
+                        |text| clip_sync.apply_remote(text),
+                    )
+                    .await
+                    {
                         if let Ok(mut st) = st_err.lock() {
                             st.last_error = Some(format!("{e:#}"));
                         }
                     }
+                    drop(clip_sync);
                 });
                 has_active = true;
             }

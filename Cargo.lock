@@ -1873,12 +1873,14 @@ dependencies = [
  "mylink-protocol",
  "mylink-router",
  "rand",
+ "raw-window-handle",
  "serde",
  "serde_json",
  "tokio",
  "tracing",
  "tracing-subscriber",
  "tray-icon",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -1886,6 +1888,7 @@ name = "mylink-cli"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "arboard",
  "clap",
  "mylink-core",
  "mylink-input",
@@ -1893,6 +1896,7 @@ dependencies = [
  "mylink-protocol",
  "mylink-router",
  "rand",
+ "sha2",
  "tokio",
  "tracing",
  "tracing-subscriber",

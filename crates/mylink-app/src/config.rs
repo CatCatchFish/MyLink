@@ -38,6 +38,10 @@ pub struct AppConfig {
     pub host_auto_start: bool,
     pub start_minimized: bool,
 
+    // Shared settings
+    pub clipboard_sync: bool,
+    pub dark_mode: bool,
+
     // macOS Receiver settings
     pub listen_port: u16,
     pub receiver_pin: String,
@@ -60,6 +64,9 @@ impl Default for AppConfig {
             batch_ms: 80,
             host_auto_start: false,
             start_minimized: false,
+
+            clipboard_sync: true,
+            dark_mode: false,
 
             listen_port: mylink_net::DEFAULT_PORT,
             receiver_pin: generate_pin(),

@@ -19,7 +19,9 @@ mylink-net.workspace = true
 mylink-input.workspace = true
 
 anyhow.workspace = true
+arboard = { version = "3", default-features = false }
 clap.workspace = true
+sha2.workspace = true
 tokio.workspace = true
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }

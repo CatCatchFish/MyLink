@@ -8,8 +8,11 @@ use sha2::Sha256;
 /// Wire protocol version.
 pub const PROTOCOL_VERSION: u16 = 1;
 
-/// Maximum payload size for a single control/input frame (64 KiB).
-pub const MAX_FRAME_LEN: usize = 64 * 1024;
+/// Maximum payload size for a single control/input/clipboard frame (4 MiB).
+pub const MAX_FRAME_LEN: usize = 4 * 1024 * 1024;
+
+/// Maximum UTF-8 byte length for a synchronized clipboard text payload (2 MiB).
+pub const MAX_CLIPBOARD_TEXT_BYTES: usize = 2 * 1024 * 1024;
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -76,6 +79,8 @@ pub enum WireMessage {
     Ping { seq: u64 },
     /// Liveness heartbeat response.
     Pong { seq: u64 },
+    /// Bidirectional UTF-8 clipboard text synchronization.
+    ClipboardText { text: String },
 }
 
 /// Derives a channel-bound mutual-authentication proof tying the shared secret/PIN

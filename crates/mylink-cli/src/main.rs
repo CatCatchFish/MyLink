@@ -2,7 +2,7 @@
 
 #[cfg(target_os = "macos")]
 use mylink_cli::motion;
-use mylink_cli::{session, InputQueue};
+use mylink_cli::{session, ClipboardSync, InputQueue};
 use std::net::SocketAddr;
 use std::time::Duration;
 
@@ -390,12 +390,23 @@ async fn run_windows_host(
 
         queue.reset(false);
         router.lock().unwrap().on_peer_connected(mac_geom);
+        let (clip_tx, clip_rx) = tokio::sync::mpsc::channel(4);
+        let clip_sync = ClipboardSync::start(
+            Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            clip_tx,
+        );
         let result = tokio::select! {
-            result = session::host(channel, &queue, batch, |geom| {
-                router.lock().unwrap().update_mac_geometry(geom)
-            }) => result,
+            result = session::host(
+                channel,
+                &queue,
+                batch,
+                clip_rx,
+                |geom| router.lock().unwrap().update_mac_geometry(geom),
+                |text| clip_sync.apply_remote(text),
+            ) => result,
             _ = overflow.notified() => Err(anyhow::anyhow!("input queue saturated or capture mode change failed")),
         };
+        drop(clip_sync);
         // Connection lost: immediately reclaim local Windows control!
         let outputs = {
             let mut guard = router.lock().unwrap_or_else(|e| e.into_inner());
@@ -591,9 +602,23 @@ async fn run_macos_receiver(
 
         let queue = inbox.clone();
         sessions.spawn(async move {
-            if let Err(e) = session::receiver(channel, &queue, session::LIVENESS).await {
+            let (clip_tx, clip_rx) = tokio::sync::mpsc::channel(4);
+            let clip_sync = ClipboardSync::start(
+                Arc::new(std::sync::atomic::AtomicBool::new(true)),
+                clip_tx,
+            );
+            if let Err(e) = session::receiver(
+                channel,
+                &queue,
+                session::LIVENESS,
+                clip_rx,
+                |text| clip_sync.apply_remote(text),
+            )
+            .await
+            {
                 warn!("Session ended: {e:#}");
             }
+            drop(clip_sync);
         });
         has_active = true;
     }

@@ -1,7 +1,9 @@
 use crate::queue::InputQueue;
 use anyhow::{bail, Context, Result};
 use mylink_net::WireChannel;
-use mylink_protocol::WireMessage::*;
+use mylink_protocol::WireMessage::{self, *};
+use mylink_protocol::MAX_CLIPBOARD_TEXT_BYTES;
+use tokio::sync::mpsc;
 use tokio::time::{timeout, Duration, Instant};
 
 pub const LIVENESS: Duration = Duration::from_secs(12);
@@ -12,7 +14,9 @@ pub async fn host(
     channel: WireChannel,
     queue: &InputQueue,
     batch: Duration,
+    clip_rx: mpsc::Receiver<WireMessage>,
     update: impl Fn(mylink_core::DesktopGeometry),
+    on_clipboard: impl Fn(String),
 ) -> Result<()> {
     let (mut reader, mut writer) = channel.split();
     // Neither half is cancelled mid-frame unless the entire socket is dropped.
@@ -32,13 +36,18 @@ pub async fn host(
                 DisplayUpdate { displays } if !displays.is_empty() => {
                     update(mylink_core::DesktopGeometry::new(displays))
                 }
+                ClipboardText { text } => {
+                    if text.len() <= MAX_CLIPBOARD_TEXT_BYTES {
+                        on_clipboard(text);
+                    }
+                }
                 _ => bail!("unexpected receiver frame"),
             }
         }
     };
     let result = tokio::select! {
         result = receive => result,
-        result = send_input(&mut writer, queue, batch) => result,
+        result = send_input(&mut writer, queue, batch, clip_rx) => result,
     };
     #[cfg(windows)]
     if result.is_err() {
@@ -70,6 +79,7 @@ async fn send_input(
     writer: &mut mylink_net::WireWriter,
     queue: &InputQueue,
     batch: Duration,
+    mut clip_rx: mpsc::Receiver<WireMessage>,
 ) -> Result<()> {
     let mut frames = Vec::new();
     let mut bytes = Vec::new();
@@ -79,11 +89,19 @@ async fn send_input(
     let mut due = None;
     let mut pacer = Pacer::default();
     let mut release_due = None;
+    let mut clip_open = true;
     loop {
         let msg = tokio::select! {
             biased;
             _ = tick.tick() => { seq += 1; Ping { seq } }
-            msg = queue.next_for_send(due,release_due) => msg,
+            msg = queue.next_for_send(due, release_due) => msg,
+            clip = clip_rx.recv(), if clip_open => match clip {
+                Some(m) => m,
+                None => {
+                    clip_open = false;
+                    continue;
+                }
+            },
         };
         let ping = matches!(msg, Ping { .. });
         if batch.is_zero() {
@@ -118,46 +136,93 @@ async fn send_input(
 }
 
 #[cfg(any(target_os = "macos", test))]
-pub async fn receiver(channel: WireChannel, queue: &InputQueue, idle: Duration) -> Result<()> {
+pub async fn receiver(
+    channel: WireChannel,
+    queue: &InputQueue,
+    idle: Duration,
+    mut clip_rx: mpsc::Receiver<WireMessage>,
+    on_clipboard: impl Fn(String),
+) -> Result<()> {
     let (mut reader, mut writer) = channel.split();
-    let mut active = None;
-    let mut latest = 0;
-    let mut deadline = Instant::now() + idle;
-    loop {
-        let msg = tokio::time::timeout_at(deadline, reader.recv_msg())
-            .await
-            .context("host heartbeat expired")??;
-        match msg {
-            Ping { seq } => {
-                deadline = Instant::now() + idle;
-                timeout(WRITE_LIMIT, writer.send_msg(&Pong { seq }))
-                    .await
-                    .context("Pong write stalled")??;
-                continue;
+    let (pong_tx, mut pong_rx) = mpsc::channel::<WireMessage>(16);
+
+    // Split reader and writer into separate futures so `reader.recv_msg()` is never
+    // cancelled mid-frame when sending outgoing clipboard updates.
+    let receive = async {
+        let mut active = None;
+        let mut latest = 0;
+        let mut deadline = Instant::now() + idle;
+        loop {
+            let msg = tokio::time::timeout_at(deadline, reader.recv_msg())
+                .await
+                .context("host heartbeat expired")??;
+            match msg {
+                Ping { seq } => {
+                    deadline = Instant::now() + idle;
+                    pong_tx
+                        .send(Pong { seq })
+                        .await
+                        .context("receiver writer channel closed")?;
+                    continue;
+                }
+                ClipboardText { text } => {
+                    if text.len() <= MAX_CLIPBOARD_TEXT_BYTES {
+                        on_clipboard(text);
+                    }
+                    continue;
+                }
+                FocusEnter { epoch, x, y }
+                    if epoch > latest && active.is_none() && x.is_finite() && y.is_finite() =>
+                {
+                    latest = epoch;
+                    active = Some(epoch);
+                }
+                FocusLeave { epoch } if epoch > latest => {
+                    latest = epoch;
+                    active = None;
+                }
+                PointerMove {
+                    epoch,
+                    x,
+                    y,
+                    dx,
+                    dy,
+                } if active == Some(epoch) && [x, y, dx, dy].iter().all(|n| n.is_finite()) => {}
+                Scroll { epoch, dx, dy }
+                    if active == Some(epoch) && dx.is_finite() && dy.is_finite() => {}
+                Key { epoch, .. } | Button { epoch, .. } if active == Some(epoch) => {}
+                _ => bail!("invalid input or focus sequence"),
             }
-            FocusEnter { epoch, x, y }
-                if epoch > latest && active.is_none() && x.is_finite() && y.is_finite() =>
-            {
-                latest = epoch;
-                active = Some(epoch);
-            }
-            FocusLeave { epoch } if epoch > latest => {
-                latest = epoch;
-                active = None;
-            }
-            PointerMove {
-                epoch,
-                x,
-                y,
-                dx,
-                dy,
-            } if active == Some(epoch) && [x, y, dx, dy].iter().all(|n| n.is_finite()) => {}
-            Scroll { epoch, dx, dy }
-                if active == Some(epoch) && dx.is_finite() && dy.is_finite() => {}
-            Key { epoch, .. } | Button { epoch, .. } if active == Some(epoch) => {}
-            _ => bail!("invalid input or focus sequence"),
+            queue.push(msg)?;
         }
-        queue.push(msg)?;
+    };
+
+    let write = async {
+        let mut clip_open = true;
+        loop {
+            let msg = tokio::select! {
+                biased;
+                pong = pong_rx.recv() => match pong {
+                    Some(m) => m,
+                    None => return Ok(()),
+                },
+                clip = clip_rx.recv(), if clip_open => match clip {
+                    Some(m) => m,
+                    None => {
+                        clip_open = false;
+                        continue;
+                    }
+                },
+            };
+            timeout(WRITE_LIMIT, writer.send_msg(&msg))
+                .await
+                .context("receiver write stalled")??;
+        }
+    };
+
+    tokio::select! {
+        result = receive => result,
+        result = write => result,
     }
 }
 
@@ -174,12 +239,22 @@ mod tests {
         );
         (host.unwrap(), mac.unwrap())
     }
+    fn unused_clip() -> mpsc::Receiver<WireMessage> {
+        let (_tx, rx) = mpsc::channel(1);
+        rx
+    }
     #[tokio::test]
     async fn silent_host_expires_even_with_open_socket() {
         let (_host, mac) = pair().await;
-        let err = receiver(mac, &InputQueue::default(), Duration::from_millis(60))
-            .await
-            .unwrap_err();
+        let err = receiver(
+            mac,
+            &InputQueue::default(),
+            Duration::from_millis(60),
+            unused_clip(),
+            |_| {},
+        )
+        .await
+        .unwrap_err();
         assert!(err.to_string().contains("heartbeat"));
     }
     #[tokio::test]
@@ -201,8 +276,8 @@ mod tests {
         })
         .unwrap();
         tokio::select! {
-            e=host(client,&tx,Duration::ZERO,|_|{})=>panic!("{e:?}"),
-            e=receiver(server,&rx,LIVENESS)=>assert!(e.unwrap_err().to_string().contains("focus")),
+            e=host(client,&tx,Duration::ZERO,unused_clip(),|_|{},|_|{})=>panic!("{e:?}"),
+            e=receiver(server,&rx,LIVENESS,unused_clip(),|_|{})=>assert!(e.unwrap_err().to_string().contains("focus")),
             _=tokio::time::sleep(Duration::from_secs(2))=>panic!("stalled"),
         }
         assert!(matches!(rx.next(None).await, FocusEnter { .. }));
@@ -251,8 +326,8 @@ mod tests {
             assert_eq!(rx.next(None).await, FocusLeave { epoch: 2 });
         };
         tokio::select! {
-            e=host(client,&tx,Duration::ZERO,|_|{})=>panic!("{e:?}"),
-            e=receiver(server,&rx,LIVENESS)=>panic!("{e:?}"),
+            e=host(client,&tx,Duration::ZERO,unused_clip(),|_|{},|_|{})=>panic!("{e:?}"),
+            e=receiver(server,&rx,LIVENESS,unused_clip(),|_|{})=>panic!("{e:?}"),
             _=exercise=>(),
             _=tokio::time::sleep(Duration::from_secs(25))=>panic!("stalled"),
         }
@@ -297,10 +372,65 @@ mod tests {
             }
         };
         tokio::select! {
-            e=host(client,&tx,Duration::from_millis(80),|_|{})=>panic!("{e:?}"),
-            e=receiver(server,&rx,LIVENESS)=>panic!("{e:?}"),
+            e=host(client,&tx,Duration::from_millis(80),unused_clip(),|_|{},|_|{})=>panic!("{e:?}"),
+            e=receiver(server,&rx,LIVENESS,unused_clip(),|_|{})=>panic!("{e:?}"),
             _=check=>(),
             _=tokio::time::sleep(Duration::from_secs(2))=>panic!("stalled"),
+        }
+    }
+
+    #[tokio::test]
+    async fn bidirectional_clipboard_syncs_without_blocking_input() {
+        let (client, server) = pair().await;
+        let tx = InputQueue::default();
+        let rx = InputQueue::default();
+        let (host_clip_tx, host_clip_rx) = mpsc::channel(4);
+        let (mac_clip_tx, mac_clip_rx) = mpsc::channel(4);
+        let (got_on_win_tx, mut got_on_win_rx) = mpsc::unbounded_channel();
+        let (got_on_mac_tx, mut got_on_mac_rx) = mpsc::unbounded_channel();
+
+        let exercise = async {
+            host_clip_tx
+                .send(ClipboardText {
+                    text: "hello from windows 你好".into(),
+                })
+                .await
+                .unwrap();
+            mac_clip_tx
+                .send(ClipboardText {
+                    text: "hello from macos 剪切板".into(),
+                })
+                .await
+                .unwrap();
+            tx.push(FocusEnter {
+                epoch: 1,
+                x: 5.,
+                y: 5.,
+            })
+            .unwrap();
+            tx.push(FocusLeave { epoch: 2 }).unwrap();
+
+            assert_eq!(
+                got_on_mac_rx.recv().await.unwrap(),
+                "hello from windows 你好"
+            );
+            assert_eq!(
+                got_on_win_rx.recv().await.unwrap(),
+                "hello from macos 剪切板"
+            );
+            assert!(matches!(rx.next(None).await, FocusEnter { .. }));
+            assert!(matches!(rx.next(None).await, FocusLeave { .. }));
+        };
+
+        tokio::select! {
+            e = host(client, &tx, Duration::from_millis(40), host_clip_rx, |_| {}, move |t| {
+                let _ = got_on_win_tx.send(t);
+            }) => panic!("{e:?}"),
+            e = receiver(server, &rx, LIVENESS, mac_clip_rx, move |t| {
+                let _ = got_on_mac_tx.send(t);
+            }) => panic!("{e:?}"),
+            _ = exercise => (),
+            _ = tokio::time::sleep(Duration::from_secs(3)) => panic!("stalled"),
         }
     }
 
@@ -364,8 +494,8 @@ mod tests {
             tokio::join!(worker, exercise);
         };
         tokio::select! {
-            e=host(client,&tx,Duration::from_millis(80),|_|{})=>panic!("{e:?}"),
-            e=receiver(server,&rx,LIVENESS)=>panic!("{e:?}"),
+            e=host(client,&tx,Duration::from_millis(80),unused_clip(),|_|{},|_|{})=>panic!("{e:?}"),
+            e=receiver(server,&rx,LIVENESS,unused_clip(),|_|{})=>panic!("{e:?}"),
             _=run=>(),
             _=tokio::time::sleep(Duration::from_secs(12))=>panic!("stalled"),
         }
@@ -435,8 +565,8 @@ mod tests {
             }
         };
         tokio::select! {
-            e=host(client,&tx,Duration::from_millis(80),|_|{})=>panic!("{e:?}"),
-            e=receiver(server,&rx,LIVENESS)=>panic!("{e:?}"),
+            e=host(client,&tx,Duration::from_millis(80),unused_clip(),|_|{},|_|{})=>panic!("{e:?}"),
+            e=receiver(server,&rx,LIVENESS,unused_clip(),|_|{})=>panic!("{e:?}"),
             _=async {tokio::join!(send,verify);}=>(),
             _=tokio::time::sleep(Duration::from_secs(3))=>panic!("stalled"),
         }
