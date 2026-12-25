@@ -1,4 +1,4 @@
-//! MyLink CLI — Minimal-loop Windows (Controller) -> macOS (Receiver) software KVM.
+//! MyLink CLI — Ultra-low-latency Windows (Controller) -> macOS (Receiver) software KVM.
 
 use std::net::SocketAddr;
 use std::time::Duration;
@@ -48,13 +48,13 @@ enum Command {
         scroll_speed: f64,
 
         /// Outward edge push pixels required before crossing (prevents accidental edge jumps).
-        #[arg(long, default_value_t = 6.0)]
+        #[arg(long, default_value_t = 2.0)]
         edge_resistance: f64,
     },
 
     /// Run on macOS (controlled machine) to receive input from Windows.
     Receiver {
-        /// UDP port to listen on for QUIC connections.
+        /// TCP port to listen on for TLS 1.3 connections.
         #[arg(long, default_value_t = mylink_net::DEFAULT_PORT)]
         port: u16,
 
@@ -229,7 +229,7 @@ async fn run_windows_host(
     use mylink_core::DesktopGeometry;
     use mylink_input::HostCapture;
     use mylink_input::windows::{WinHostCapture, enumerate_displays};
-    use mylink_protocol::{PointerDatagram, WireMessage};
+    use mylink_protocol::WireMessage;
     use mylink_router::{HostRouter, RouterConfig, RouterOutput};
     use std::sync::{Arc, Mutex, OnceLock};
     use tokio::sync::{Notify, mpsc};
@@ -263,16 +263,15 @@ async fn run_windows_host(
         win_geom,
     )));
 
-    // Discrete reliable events (FocusEnter/Leave, Button, Scroll, Key).
+    // Discrete ordered events (FocusEnter/Leave, Button, Scroll, Key).
     let (wire_tx, mut wire_rx) = mpsc::channel::<WireMessage>(1024);
-    // Coalescing latest-only pointer mailbox (sent over unreliable QUIC datagrams).
+    // Coalescing latest-only pointer mailbox (~125 Hz burst cap, 0 ms idle latency).
     let pointer_box: Arc<Mutex<Option<PendingPointer>>> = Arc::new(Mutex::new(None));
     let pointer_notify = Arc::new(Notify::new());
     let capture_slot: Arc<OnceLock<Arc<WinHostCapture>>> = Arc::new(OnceLock::new());
 
     let router_cb = router.clone();
     let capture_cb = capture_slot.clone();
-    // Never block the OS hook or silently lose a key release under backpressure.
     let overflow = Arc::new(Notify::new());
     let overflow_cb = overflow.clone();
     let queue_input = move |msg| {
@@ -325,8 +324,8 @@ async fn run_windows_host(
                     }
                 }
                 RouterOutput::Send(msg) => {
-                    // Before any button/scroll/leave event, snapshot any coalesced pointer
-                    // position into the reliable stream so clicks land on the exact pixel.
+                    // Flush latest coalesced pointer position right before clicks/scrolls
+                    // so every click lands on the exact target pixel.
                     if matches!(msg, WireMessage::Button { .. } | WireMessage::Scroll { .. }) {
                         if let Ok(mut slot) = pointer_box_cb.lock() {
                             if let Some(p) = slot.take() {
@@ -338,6 +337,12 @@ async fn run_windows_host(
                                     dy: p.dy,
                                 });
                             }
+                        }
+                    }
+                    // Clear any stale pointer move on FocusLeave.
+                    if matches!(msg, WireMessage::FocusLeave { .. }) {
+                        if let Ok(mut slot) = pointer_box_cb.lock() {
+                            *slot = None;
                         }
                     }
                     queue_input(msg);
@@ -356,9 +361,10 @@ async fn run_windows_host(
     let _ = capture_slot.set(capture.clone());
 
     info!("=========================================================");
-    info!("MyLink Windows Host running!");
+    info!("MyLink Windows Host running! (Transport: TCP + TLS 1.3)");
     info!("  Mac edge        : {:?}", edge);
     info!("  Keymap preset   : {:?}", keymap);
+    info!("  Edge resistance : {:.1} px", edge_resistance);
     info!("  Emergency exit  : Ctrl + Alt + Shift + Esc");
     info!("  Quick toggle    : Ctrl + Alt + Shift + Tab");
     info!("=========================================================");
@@ -373,9 +379,9 @@ async fn run_windows_host(
         }
     });
 
-    // Cap pointer datagram rate at ~250 Hz (4 ms) during continuous bursts so 1000Hz+ mice
-    // never flood Wi-Fi or macOS WindowServer, while idle moves fire with 0 ms delay.
-    const MIN_POINTER_INTERVAL: Duration = Duration::from_millis(4);
+    // Cap coalesced pointer frames at ~125 Hz (8 ms) during continuous motion;
+    // first move after idle fires immediately with 0 ms delay.
+    const MIN_POINTER_INTERVAL: Duration = Duration::from_millis(8);
 
     loop {
         let target_addr = match peer_override {
@@ -430,29 +436,19 @@ async fn run_windows_host(
             guard.on_peer_connected(mac_geom);
         }
 
-        // Split the QUIC connection into dedicated, non-cancelling full-duplex tasks!
-        // IMPORTANT: `read_frame` and `write_frame` are NOT cancel-safe, so they must
-        // only be cancelled when tearing down the whole session.
-        let mylink_net::WireChannel {
-            _endpoint,
-            conn,
-            mut send,
-            mut recv,
-            ..
-        } = channel;
-
+        let (mut reader, mut writer) = channel.split();
         let (disc_tx, mut disc_rx) = mpsc::channel::<String>(4);
         let (ping_tx, mut ping_rx) = mpsc::channel::<WireMessage>(16);
         let session_start = std::time::Instant::now();
         let last_pong_ms = Arc::new(std::sync::atomic::AtomicU64::new(0));
 
-        // Task 1: Dedicated reliable stream reader (never cancelled mid-frame).
+        // Task 1: Dedicated TLS stream reader (never cancelled mid-frame).
         let recv_router = router.clone();
         let recv_pong = last_pong_ms.clone();
         let recv_disc = disc_tx.clone();
         let recv_task = tokio::spawn(async move {
             loop {
-                match mylink_net::read_frame(&mut recv).await {
+                match reader.recv_msg().await {
                     Ok(WireMessage::Pong { .. }) => {
                         let ms = session_start.elapsed().as_millis() as u64;
                         recv_pong.store(ms, std::sync::atomic::Ordering::Release);
@@ -463,54 +459,16 @@ async fn run_windows_host(
                     }
                     Ok(_) => {}
                     Err(e) => {
-                        let _ = recv_disc
-                            .try_send(format!("Receiver reliable stream read failed: {e:#}"));
+                        let _ = recv_disc.try_send(format!("Receiver stream read failed: {e:#}"));
                         break;
                     }
                 }
             }
         });
 
-        // Task 2: Dedicated QUIC datagram pointer sender (coalesced + 250Hz burst pacing).
-        let dgram_conn = conn.clone();
-        let dgram_box = pointer_box.clone();
-        let dgram_notify = pointer_notify.clone();
-        let dgram_disc = disc_tx.clone();
-        let dgram_task = tokio::spawn(async move {
-            let mut pointer_seq = 0u64;
-            let mut last_sent = tokio::time::Instant::now() - MIN_POINTER_INTERVAL;
-            loop {
-                dgram_notify.notified().await;
-                let now = tokio::time::Instant::now();
-                let elapsed = now.saturating_duration_since(last_sent);
-                if elapsed < MIN_POINTER_INTERVAL {
-                    tokio::time::sleep(MIN_POINTER_INTERVAL - elapsed).await;
-                }
-                if let Some(p) = dgram_box.lock().ok().and_then(|mut g| g.take()) {
-                    pointer_seq += 1;
-                    let dgram = PointerDatagram {
-                        epoch: p.epoch,
-                        seq: pointer_seq,
-                        x: p.x as f32,
-                        y: p.y as f32,
-                        dx: p.dx as f32,
-                        dy: p.dy as f32,
-                    };
-                    if let Err(e) = dgram_conn.send_datagram(dgram.encode().to_vec().into()) {
-                        let _ = dgram_disc.try_send(format!("Pointer datagram send failed: {e:#}"));
-                        break;
-                    }
-                    last_sent = tokio::time::Instant::now();
-                }
-            }
-        });
-
-        // Task 3: Heartbeat & transport telemetry supervisor.
-        // Rely primarily on QUIC native keep-alive (4s) / idle-timeout (10s) and conn.closed();
-        // application Ping/Pong measures RTT and only force-closes after 15s of total silence.
+        // Task 2: Heartbeat supervisor (2s ping, 12s timeout watchdog).
         let hb_pong = last_pong_ms.clone();
         let hb_disc = disc_tx.clone();
-        let hb_conn = conn.clone();
         let hb_task = tokio::spawn(async move {
             let mut interval = tokio::time::interval(Duration::from_secs(2));
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -521,20 +479,10 @@ async fn run_windows_host(
                 let last_ms = hb_pong.load(std::sync::atomic::Ordering::Acquire);
                 let gap = now_ms.saturating_sub(last_ms);
                 if now_ms > 6_000 && gap > 6_000 {
-                    let st = hb_conn.stats();
-                    warn!(
-                        "Slow Pong ({gap} ms) — QUIC rtt={:?}, lost_pkts={}, tx_dgrams={}, rx_dgrams={}",
-                        hb_conn.rtt(),
-                        st.path.lost_packets,
-                        st.udp_tx.datagrams,
-                        st.udp_rx.datagrams
-                    );
+                    warn!("Slow Pong ({gap} ms) over TCP+TLS");
                 }
-                if now_ms > 15_000 && gap > 15_000 {
-                    let _ = hb_disc.try_send(format!(
-                        "Heartbeat timeout: no Pong for {gap} ms (rtt={:?})",
-                        hb_conn.rtt()
-                    ));
+                if now_ms > 12_000 && gap > 12_000 {
+                    let _ = hb_disc.try_send(format!("Heartbeat timeout: no Pong for {gap} ms"));
                     break;
                 }
                 ping_seq += 1;
@@ -542,15 +490,12 @@ async fn run_windows_host(
             }
         });
 
-        // Task 4: Native QUIC connection closure observer.
-        let close_conn = conn.clone();
-        let close_disc = disc_tx.clone();
-        let close_task = tokio::spawn(async move {
-            let err = close_conn.closed().await;
-            let _ = close_disc.try_send(format!("QUIC connection closed: {err}"));
-        });
+        // Main session loop: Dedicated TLS stream writer with 125 Hz pointer coalescing.
+        let mut last_pointer_sent = tokio::time::Instant::now() - MIN_POINTER_INTERVAL;
+        let pacing_sleep = tokio::time::sleep(Duration::from_secs(86400));
+        tokio::pin!(pacing_sleep);
+        let mut pacing_armed = false;
 
-        // Prioritize disconnects and heartbeats even during a burst of input.
         let disconnect_reason: String = loop {
             let next_msg = tokio::select! {
                 biased;
@@ -558,33 +503,63 @@ async fn run_windows_host(
                 _ = overflow.notified() => break "Input queue saturated".into(),
                 Some(ping) = ping_rx.recv() => ping,
                 Some(msg) = wire_rx.recv() => msg,
+                _ = pointer_notify.notified(), if !pacing_armed => {
+                    let now = tokio::time::Instant::now();
+                    let elapsed = now.saturating_duration_since(last_pointer_sent);
+                    if elapsed >= MIN_POINTER_INTERVAL {
+                        match pointer_box.lock().ok().and_then(|mut g| g.take()) {
+                            Some(p) => {
+                                last_pointer_sent = now;
+                                WireMessage::PointerMove {
+                                    epoch: p.epoch,
+                                    x: p.x,
+                                    y: p.y,
+                                    dx: p.dx,
+                                    dy: p.dy,
+                                }
+                            }
+                            None => continue,
+                        }
+                    } else {
+                        pacing_sleep.as_mut().reset(last_pointer_sent + MIN_POINTER_INTERVAL);
+                        pacing_armed = true;
+                        continue;
+                    }
+                }
+                _ = &mut pacing_sleep, if pacing_armed => {
+                    pacing_armed = false;
+                    match pointer_box.lock().ok().and_then(|mut g| g.take()) {
+                        Some(p) => {
+                            last_pointer_sent = tokio::time::Instant::now();
+                            WireMessage::PointerMove {
+                                epoch: p.epoch,
+                                x: p.x,
+                                y: p.y,
+                                dx: p.dx,
+                                dy: p.dy,
+                            }
+                        }
+                        None => continue,
+                    }
+                }
             };
-            // A blocked write must not prevent the watchdog from reclaiming input.
-            // Cancellation here always tears down the entire stream.
+
+            // Only tear-down signals can interrupt an in-progress write.
             tokio::select! {
                 Some(reason) = disc_rx.recv() => break reason,
                 _ = overflow.notified() => break "Input queue saturated".into(),
-                result = mylink_net::write_frame(&mut send, &next_msg) => {
+                result = writer.send_msg(&next_msg) => {
                     if let Err(e) = result {
-                        break format!("Reliable stream write failed: {e:#}");
+                        break format!("TLS stream write failed: {e:#}");
                     }
                 }
             }
         };
 
-        let st = conn.stats();
-        warn!(
-            "Session ended: {disconnect_reason} (rtt={:?}, lost_pkts={}, tx_dgrams={}, rx_dgrams={})",
-            conn.rtt(),
-            st.path.lost_packets,
-            st.udp_tx.datagrams,
-            st.udp_rx.datagrams
-        );
+        warn!("Session ended: {disconnect_reason}");
         recv_task.abort();
-        dgram_task.abort();
         hb_task.abort();
-        close_task.abort();
-        conn.close(0u32.into(), b"session reset");
+        writer.shutdown().await;
 
         // Connection lost: immediately reclaim local Windows control!
         let outputs = {
@@ -597,10 +572,8 @@ async fn run_windows_host(
                 let _ = capture.set_mode(mode, warp_to);
             }
         }
-        // Keep the endpoint alive to flush CONNECTION_CLOSE without delaying focus recovery.
         warn!("Reclaimed local Windows focus. Retrying in 2s...");
         tokio::time::sleep(Duration::from_secs(2)).await;
-        drop(_endpoint);
     }
 }
 
@@ -648,10 +621,12 @@ async fn run_macos_receiver(port: u16, pin: Option<String>, natural_scroll: bool
         }
     };
 
-    let (endpoint, cert_sha256) = mylink_net::bind_receiver_endpoint(port)?;
+    let listener = mylink_net::ReceiverListener::bind(port)?;
+    let acceptor = listener.acceptor();
+    let cert_sha256 = listener.cert_sha256();
 
-    // Dedicated OS injection thread decoupled from QUIC network I/O.
-    // Coalesces any backlogged PointerMove datagrams so WindowServer never falls behind!
+    // Dedicated OS injection thread decoupled from network I/O.
+    // Coalesces any backlogged PointerMove frames so WindowServer never falls behind!
     let mut injector = MacInjector::new(natural_scroll)?;
     let inbox = Arc::new((Mutex::new(InjectorInbox::default()), Condvar::new()));
     let inbox_worker = inbox.clone();
@@ -701,20 +676,19 @@ async fn run_macos_receiver(port: u16, pin: Option<String>, natural_scroll: bool
         })?;
 
     info!("=========================================================");
-    info!("MyLink macOS Receiver listening on UDP port {port}");
+    info!("MyLink macOS Receiver listening on TCP port {port} (TLS 1.3)");
     info!("  Pairing PIN : {pin}");
     info!("  On Windows, run:");
     info!("    mylink.exe host --pin {pin}");
     info!("=========================================================");
 
     let mut sessions = tokio::task::JoinSet::new();
-    let mut active: Option<mylink_net::QuicConnection> = None;
+    let mut has_active = false;
     let mut handshakes = tokio::task::JoinSet::new();
     let mut arrival = 0u64;
     let mut newest = 0u64;
+
     loop {
-        // Never let an incomplete handshake block a valid reconnect. Bound both
-        // the number and lifetime of outstanding handshakes.
         let replacement = tokio::select! {
             biased;
             done = sessions.join_next(), if !sessions.is_empty() => {
@@ -740,31 +714,44 @@ async fn run_macos_receiver(port: u16, pin: Option<String>, natural_scroll: bool
                     }
                 }
             }
-            incoming = endpoint.accept() => {
-                let Some(incoming) = incoming else {
-                    anyhow::bail!("QUIC receiver endpoint closed");
+            accepted = listener.accept_raw() => {
+                let (stream, remote) = match accepted {
+                    Ok(pair) => pair,
+                    Err(e) => {
+                        warn!("TCP accept error: {e:#}");
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        continue;
+                    }
                 };
                 if handshakes.len() >= 4 {
-                    incoming.refuse();
+                    drop(stream);
                     continue;
                 }
                 arrival += 1;
                 let pin = pin.clone();
+                let acceptor = acceptor.clone();
                 let current = enumerate_displays()
                     .map(|g| g.displays)
                     .unwrap_or_else(|_| displays.displays.clone());
                 handshakes.spawn(async move {
-                    let auth = mylink_net::authenticate_incoming(incoming, &cert_sha256, &pin, current);
+                    let auth = mylink_net::authenticate_incoming(
+                        stream,
+                        remote,
+                        acceptor,
+                        cert_sha256,
+                        &pin,
+                        current,
+                    );
                     (arrival, tokio::time::timeout(Duration::from_secs(5), auth).await)
                 });
                 continue;
             }
         };
 
-        if let Some(old) = active.take() {
-            old.close(0u32.into(), b"session ended");
-            // Wait until no old reader can enqueue input or release new keys.
+        if has_active {
+            // Abort & drop old TLS reader/writer tasks to close the old TCP socket cleanly.
             sessions.shutdown().await;
+            has_active = false;
             let (lock, cvar) = &*inbox;
             let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
             g.pending_move = None;
@@ -774,128 +761,78 @@ async fn run_macos_receiver(port: u16, pin: Option<String>, natural_scroll: bool
             info!("Session ended, queued release of all remote keys/buttons");
         }
         let Some(channel) = replacement else { continue };
-        info!("Session active with Windows host '{}'", channel.peer_name);
-        let mylink_net::WireChannel {
-            conn,
-            mut send,
-            mut recv,
-            ..
-        } = channel;
+        info!(
+            "Session active with Windows host '{}' ({})",
+            channel.peer_name, channel.remote_addr
+        );
+        let (mut reader, mut writer) = channel.split();
 
-        let min_epoch = Arc::new(std::sync::atomic::AtomicU64::new(1));
-        let last_dgram_seq = Arc::new(std::sync::atomic::AtomicU64::new(0));
-
-        // Task 1: Dedicated QUIC datagram reader (isolated from reliable stream!).
-        let dgram_conn = conn.clone();
-        let dgram_inbox = inbox.clone();
-        let dgram_min_epoch = min_epoch.clone();
-        let dgram_last_seq = last_dgram_seq.clone();
-        sessions.spawn(async move {
-            loop {
-                match dgram_conn.read_datagram().await {
-                    Ok(bytes) => {
-                        if let Some(dg) = mylink_protocol::PointerDatagram::decode(&bytes) {
-                            let min_ep = dgram_min_epoch.load(std::sync::atomic::Ordering::Acquire);
-                            let prev_seq =
-                                dgram_last_seq.load(std::sync::atomic::Ordering::Acquire);
-                            if dg.epoch >= min_ep && dg.seq > prev_seq {
-                                dgram_last_seq.store(dg.seq, std::sync::atomic::Ordering::Release);
-                                let (lock, cvar) = &*dgram_inbox;
-                                if let Ok(mut g) = lock.lock() {
-                                    match g.pending_move.as_mut() {
-                                        Some(m) => {
-                                            m.0 = dg.x as f64;
-                                            m.1 = dg.y as f64;
-                                            m.2 += dg.dx as f64;
-                                            m.3 += dg.dy as f64;
-                                        }
-                                        None => {
-                                            g.pending_move = Some((
-                                                dg.x as f64,
-                                                dg.y as f64,
-                                                dg.dx as f64,
-                                                dg.dy as f64,
-                                            ));
-                                        }
-                                    }
-                                    cvar.notify_one();
-                                }
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        warn!("Datagram reader stopped: {e:#}");
-                        break;
-                    }
-                }
-            }
-        });
-
-        // Task 2: Dedicated reliable stream writer (for Pong / DisplayUpdate).
+        // Task 1: Dedicated TLS stream writer (for Pong / DisplayUpdate).
         let (reply_tx, mut reply_rx) = tokio::sync::mpsc::channel::<WireMessage>(32);
         sessions.spawn(async move {
             while let Some(msg) = reply_rx.recv().await {
-                if let Err(e) = mylink_net::write_frame(&mut send, &msg).await {
+                if let Err(e) = writer.send_msg(&msg).await {
                     warn!("Receiver reply write failed: {e:#}");
                     break;
                 }
             }
         });
 
-        // Task 3: Dedicated reliable stream reader (NEVER cancelled mid-frame!).
+        // Task 2: Dedicated TLS stream reader (NEVER cancelled mid-frame!).
         let reader_inbox = inbox.clone();
-        let reader_conn = conn.clone();
         sessions.spawn(async move {
             loop {
-                match mylink_net::read_frame(&mut recv).await {
+                match reader.recv_msg().await {
                     Ok(WireMessage::Ping { seq }) => {
                         if reply_tx.try_send(WireMessage::Pong { seq }).is_err() {
                             warn!("Reply queue full while sending Pong");
                             break;
                         }
                     }
-                    Ok(msg) => {
-                        match &msg {
-                            WireMessage::FocusEnter { epoch, .. } => {
-                                min_epoch.store(*epoch, std::sync::atomic::Ordering::Release);
-                                last_dgram_seq.store(0, std::sync::atomic::Ordering::Release);
+                    Ok(WireMessage::PointerMove { x, y, dx, dy, .. }) => {
+                        let (lock, cvar) = &*reader_inbox;
+                        if let Ok(mut g) = lock.lock() {
+                            match g.pending_move.as_mut() {
+                                Some(m) => {
+                                    m.0 = x;
+                                    m.1 = y;
+                                    m.2 += dx;
+                                    m.3 += dy;
+                                }
+                                None => {
+                                    g.pending_move = Some((x, y, dx, dy));
+                                }
                             }
-                            WireMessage::FocusLeave { epoch } => {
-                                min_epoch.store(
-                                    epoch.saturating_add(1),
-                                    std::sync::atomic::Ordering::Release,
-                                );
-                            }
-                            _ => {}
+                            cvar.notify_one();
                         }
+                    }
+                    Ok(msg) => {
                         let (lock, cvar) = &*reader_inbox;
                         if let Ok(mut g) = lock.lock() {
                             if matches!(msg, WireMessage::FocusLeave { .. }) {
                                 g.pending_move = None;
-                            }
-                            // Never silently drop key-up events under overload.
-                            if g.discrete.len() >= 1024 {
-                                warn!("Input queue saturated, resetting session");
-                                break;
+                            } else if let Some((x, y, dx, dy)) = g.pending_move.take() {
+                                // Flush coalesced pointer move BEFORE discrete clicks/scrolls
+                                // so every click lands at the exact cursor coordinate!
+                                g.discrete.push_back(WireMessage::PointerMove {
+                                    epoch: 0,
+                                    x,
+                                    y,
+                                    dx,
+                                    dy,
+                                });
                             }
                             g.discrete.push_back(msg);
                             cvar.notify_one();
                         }
                     }
                     Err(e) => {
-                        let st = reader_conn.stats();
-                        warn!(
-                            "Host reliable stream disconnected: {e:#} (rtt={:?}, lost_pkts={}, tx_dgrams={}, rx_dgrams={})",
-                            reader_conn.rtt(),
-                            st.path.lost_packets,
-                            st.udp_tx.datagrams,
-                            st.udp_rx.datagrams
-                        );
+                        warn!("Host TCP+TLS stream disconnected: {e:#}");
                         break;
                     }
                 }
             }
         });
-        active = Some(conn);
+        has_active = true;
     }
 }

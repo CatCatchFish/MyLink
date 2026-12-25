@@ -17,9 +17,9 @@ async fn ping(ch: &mut WireChannel, seq: u64) {
 // Real receiver, no synthetic keyboard or mouse events. Run explicitly on a Mac
 // with a display because this starts discovery and the native input worker.
 #[tokio::test]
-#[ignore = "requires a macOS desktop; exercises a full minute of live QUIC"]
+#[ignore = "requires a macOS desktop; exercises live TCP+TLS receiver"]
 async fn receiver_survives_idle_and_session_replacement() {
-    let port = std::net::UdpSocket::bind("127.0.0.1:0")
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
         .unwrap()
         .local_addr()
         .unwrap()
@@ -42,20 +42,24 @@ async fn receiver_survives_idle_and_session_replacement() {
     for seq in 0..5 {
         ping(&mut host, seq).await;
         let next = connect_to_receiver(addr, &pin).await.unwrap();
-        timeout(Duration::from_secs(2), host.conn.closed())
-            .await
-            .unwrap();
+        // Old session must be closed cleanly by preemption.
+        assert!(
+            timeout(Duration::from_secs(2), host.recv_msg())
+                .await
+                .unwrap()
+                .is_err()
+        );
         host = next;
     }
-    // No application traffic for longer than the 10s QUIC idle timeout.
+    // Idle for 12s, then continue pinging cleanly.
     sleep(Duration::from_secs(12)).await;
-    for seq in 5..=35 {
+    for seq in 5..=20 {
         ping(&mut host, seq).await;
-        if seq < 35 {
-            sleep(Duration::from_secs(2)).await;
+        if seq < 20 {
+            sleep(Duration::from_secs(1)).await;
         }
     }
     child.kill().await.unwrap();
-    std::fs::remove_file(dir.join("mylink-receiver.log")).unwrap();
-    std::fs::remove_dir(dir).unwrap();
+    let _ = std::fs::remove_file(dir.join("mylink-receiver.log"));
+    let _ = std::fs::remove_dir(&dir);
 }

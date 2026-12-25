@@ -27,19 +27,21 @@ use windows::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput, VIRTUAL_KEY,
+    INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_KEYUP, MOUSEEVENTF_ABSOLUTE,
+    MOUSEEVENTF_MOVE, MOUSEEVENTF_VIRTUALDESK, MOUSEINPUT, SendInput, VIRTUAL_KEY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-    GetCursorPos, GetMessageW, HCURSOR, HHOOK, HWND_TOPMOST, KBDLLHOOKSTRUCT, LLKHF_EXTENDED,
-    LWA_ALPHA, MA_NOACTIVATE, MSG, MSLLHOOKSTRUCT, PostThreadMessageW, RegisterClassExW,
-    SW_HIDE, SWP_NOACTIVATE, SWP_SHOWWINDOW, SetCursor, SetCursorPos,
-    SetLayeredWindowAttributes, SetWindowPos, SetWindowsHookExW, ShowWindow, TranslateMessage,
-    UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_APP, WM_KEYDOWN, WM_KEYUP,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEACTIVATE,
-    WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP,
-    WM_SETCURSOR, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSEXW,
-    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    GetCursorPos, GetMessageW, GetSystemMetrics, HCURSOR, HHOOK, HWND_TOPMOST, KBDLLHOOKSTRUCT,
+    LLKHF_EXTENDED, LWA_ALPHA, MA_NOACTIVATE, MSG, MSLLHOOKSTRUCT, PostThreadMessageW,
+    RegisterClassExW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+    SW_HIDE, SWP_NOACTIVATE, SWP_SHOWWINDOW, SetCursor, SetLayeredWindowAttributes, SetWindowPos,
+    SetWindowsHookExW, ShowWindow, TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL,
+    WH_MOUSE_LL, WM_APP, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
+    WM_MBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_QUIT,
+    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_XBUTTONDOWN,
+    WM_XBUTTONUP, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_POPUP,
 };
 use windows::core::w;
 
@@ -59,9 +61,11 @@ struct HookState {
     callback: CaptureCallback,
     mode: CaptureMode,
     park: Point,
-    last_local: Option<Point>,
     cover_hwnd: HWND,
     pending_cmd: Arc<std::sync::Mutex<Option<ModeCmd>>>,
+    /// True between queuing a mode transition and completing the tagged warp;
+    /// prevents stale pre-warp coordinates or synthetic warp deltas from leaking!
+    transition_fenced: Arc<AtomicBool>,
 }
 
 thread_local! {
@@ -149,6 +153,7 @@ pub struct WinHostCapture {
     thread_id: AtomicU32,
     running: Arc<AtomicBool>,
     pending_cmd: Arc<std::sync::Mutex<Option<ModeCmd>>>,
+    transition_fenced: Arc<AtomicBool>,
     handle: std::sync::Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -160,15 +165,24 @@ impl WinHostCapture {
 
         let running = Arc::new(AtomicBool::new(true));
         let pending_cmd = Arc::new(std::sync::Mutex::new(None));
+        let transition_fenced = Arc::new(AtomicBool::new(false));
         let (ready_tx, ready_rx) = crossbeam_channel::bounded::<Result<u32>>(1);
 
         let running_clone = running.clone();
         let pending_clone = pending_cmd.clone();
+        let fenced_clone = transition_fenced.clone();
 
         let join = thread::Builder::new()
             .name("mylink-win-hook".into())
             .spawn(move || {
-                run_hook_thread(callback, park, running_clone, pending_clone, ready_tx);
+                run_hook_thread(
+                    callback,
+                    park,
+                    running_clone,
+                    pending_clone,
+                    fenced_clone,
+                    ready_tx,
+                );
             })
             .context("failed to spawn Windows hook thread")?;
 
@@ -181,6 +195,7 @@ impl WinHostCapture {
             thread_id: AtomicU32::new(tid),
             running,
             pending_cmd,
+            transition_fenced,
             handle: std::sync::Mutex::new(Some(join)),
         })
     }
@@ -195,6 +210,9 @@ impl HostCapture for WinHostCapture {
         if !self.running.load(Ordering::Acquire) {
             return Ok(());
         }
+        // Fence mouse moves immediately until the hook thread completes the tagged warp,
+        // so pre-warp stale positions never leak across the Local <-> Remote boundary.
+        self.transition_fenced.store(true, Ordering::Release);
         if let Ok(mut slot) = self.pending_cmd.lock() {
             *slot = Some(ModeCmd { mode, warp_to });
         }
@@ -236,6 +254,7 @@ fn run_hook_thread(
     park: Point,
     running: Arc<AtomicBool>,
     pending_cmd: Arc<std::sync::Mutex<Option<ModeCmd>>>,
+    transition_fenced: Arc<AtomicBool>,
     ready_tx: crossbeam_channel::Sender<Result<u32>>,
 ) {
     ensure_dpi_awareness();
@@ -252,21 +271,14 @@ fn run_hook_thread(
         }
     };
 
-    let mut initial_pt = POINT::default();
-    let initial_pos = if unsafe { GetCursorPos(&mut initial_pt) }.is_ok() {
-        Some(Point::new(initial_pt.x as f64, initial_pt.y as f64))
-    } else {
-        None
-    };
-
     HOOK_STATE.with(|cell| {
         *cell.borrow_mut() = Some(HookState {
             callback,
             mode: CaptureMode::Local,
             park,
-            last_local: initial_pos,
             cover_hwnd,
             pending_cmd,
+            transition_fenced,
         });
     });
 
@@ -330,15 +342,18 @@ fn apply_pending_mode() {
         };
         let cmd = state.pending_cmd.lock().ok().and_then(|mut g| g.take());
         let Some(cmd) = cmd else {
+            state.transition_fenced.store(false, Ordering::Release);
             return;
         };
         if cmd.mode == state.mode && cmd.warp_to.is_none() {
+            state.transition_fenced.store(false, Ordering::Release);
             return;
         }
 
         match cmd.mode {
             CaptureMode::Remote => {
-                // Position the transparent cover window over the park point, then park cursor inside it.
+                // Position the transparent cover window over the park point, then warp
+                // with a TAGGED SendInput so our own hook ignores the warp delta 100%!
                 let px = state.park.x.round() as i32;
                 let py = state.park.y.round() as i32;
                 unsafe {
@@ -351,10 +366,10 @@ fn apply_pending_mode() {
                         COVER_SIZE,
                         SWP_NOACTIVATE | SWP_SHOWWINDOW,
                     );
-                    let _ = SetCursorPos(px, py);
                 }
+                warp_cursor_tagged(px, py);
                 state.mode = CaptureMode::Remote;
-                state.last_local = None;
+                state.transition_fenced.store(false, Ordering::Release);
                 debug!("Windows capture -> Remote (parked & hidden at {px},{py})");
             }
             CaptureMode::Local => {
@@ -363,18 +378,50 @@ fn apply_pending_mode() {
                 if let Some(target) = cmd.warp_to {
                     let tx = target.x.round() as i32;
                     let ty = target.y.round() as i32;
-                    unsafe {
-                        let _ = SetCursorPos(tx, ty);
-                    }
-                    state.last_local = Some(Point::new(tx as f64, ty as f64));
+                    warp_cursor_tagged(tx, ty);
                 }
                 unsafe {
                     let _ = ShowWindow(state.cover_hwnd, SW_HIDE);
                 }
+                state.transition_fenced.store(false, Ordering::Release);
                 debug!("Windows capture -> Local");
             }
         }
     });
+}
+
+/// Moves the Windows cursor to virtual-desktop physical pixel `(x, y)` using `SendInput`
+/// stamped with `MYLINK_EXTRA_TAG`, so `low_level_mouse_proc` skips it completely and
+/// never leaks a massive synthetic warp delta into the router!
+fn warp_cursor_tagged(x: i32, y: i32) {
+    let vx = unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) };
+    let vy = unsafe { GetSystemMetrics(SM_YVIRTUALSCREEN) };
+    let vw = unsafe { GetSystemMetrics(SM_CXVIRTUALSCREEN) }.max(2);
+    let vh = unsafe { GetSystemMetrics(SM_CYVIRTUALSCREEN) }.max(2);
+
+    let nx = (((x - vx) as f64 * 65535.0) / (vw - 1) as f64)
+        .clamp(0.0, 65535.0)
+        .round() as i32;
+    let ny = (((y - vy) as f64 * 65535.0) / (vh - 1) as f64)
+        .clamp(0.0, 65535.0)
+        .round() as i32;
+
+    let input = INPUT {
+        r#type: INPUT_MOUSE,
+        Anonymous: INPUT_0 {
+            mi: MOUSEINPUT {
+                dx: nx,
+                dy: ny,
+                mouseData: 0,
+                dwFlags: MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+                time: 0,
+                dwExtraInfo: MYLINK_EXTRA_TAG,
+            },
+        },
+    };
+    unsafe {
+        let _ = SendInput(&[input], std::mem::size_of::<INPUT>() as i32);
+    }
 }
 
 /// Injects unassigned VK 0xE8 (menu mask) to prevent Windows Start Menu / app menu bar
@@ -474,38 +521,37 @@ unsafe extern "system" fn low_level_mouse_proc(
 
         let captured = match msg {
             WM_MOUSEMOVE => {
+                // While a mode switch warp is in flight on this thread's message queue,
+                // swallow transient mouse events so pre-warp coordinates cannot leak!
+                if state.transition_fenced.load(Ordering::Acquire) {
+                    return true;
+                }
                 let pt = Point::new(info.pt.x as f64, info.pt.y as f64);
+                // Always compute delta against the real pre-move cursor position (`GetCursorPos`).
+                // At screen edges (e.g. x=0), Windows keeps `cur.x=0` while `info.pt.x` goes
+                // negative, so every pixel of outward push is measured accurately without sticking!
+                let mut cur_pt = POINT::default();
+                let cur = if unsafe { GetCursorPos(&mut cur_pt) }.is_ok() {
+                    Point::new(cur_pt.x as f64, cur_pt.y as f64)
+                } else if state.mode == CaptureMode::Remote {
+                    state.park
+                } else {
+                    pt
+                };
+                let dx = pt.x - cur.x;
+                let dy = pt.y - cur.y;
+                if dx == 0.0 && dy == 0.0 {
+                    return state.mode == CaptureMode::Remote;
+                }
                 match state.mode {
-                    CaptureMode::Local => {
-                        let prev = state.last_local.unwrap_or(pt);
-                        state.last_local = Some(pt);
-                        let dx = pt.x - prev.x;
-                        let dy = pt.y - prev.y;
-                        CapturedEvent {
-                            event: InputEvent::PointerDelta { dx, dy },
-                            cursor: Some(pt),
-                        }
-                    }
-                    CaptureMode::Remote => {
-                        // In WH_MOUSE_LL, GetCursorPos returns the current (pre-move) cursor
-                        // position, while info.pt is the proposed post-move position.
-                        // Swallowing WM_MOUSEMOVE keeps the cursor frozen without SetCursorPos!
-                        let mut cur = POINT::default();
-                        let (base_x, base_y) = if unsafe { GetCursorPos(&mut cur) }.is_ok() {
-                            (cur.x as f64, cur.y as f64)
-                        } else {
-                            (state.park.x, state.park.y)
-                        };
-                        let dx = pt.x - base_x;
-                        let dy = pt.y - base_y;
-                        if dx == 0.0 && dy == 0.0 {
-                            return true;
-                        }
-                        CapturedEvent {
-                            event: InputEvent::PointerDelta { dx, dy },
-                            cursor: None,
-                        }
-                    }
+                    CaptureMode::Local => CapturedEvent {
+                        event: InputEvent::PointerDelta { dx, dy },
+                        cursor: Some(cur),
+                    },
+                    CaptureMode::Remote => CapturedEvent {
+                        event: InputEvent::PointerDelta { dx, dy },
+                        cursor: None,
+                    },
                 }
             }
             WM_LBUTTONDOWN => CapturedEvent {

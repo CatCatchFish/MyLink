@@ -1,10 +1,14 @@
-//! Encrypted QUIC transport and LAN mDNS discovery for MyLink.
+//! Encrypted TLS 1.3 over TCP (`TCP_NODELAY` + OS keepalive) transport and LAN mDNS discovery.
+//!
+//! Why TCP + TLS 1.3 instead of QUIC/UDP for single-hop LAN KVM:
+//! - Completely immune to home router UDP Flood / DoS protection and Windows UDP driver stalls.
+//! - `TCP_NODELAY` + sender/receiver pointer coalescing (~125 Hz) delivers the same single-digit ms
+//!   LAN latency while preserving strict ordering between pointer moves and clicks/keys.
 //!
 //! Security model:
-//! - Every connection uses QUIC with TLS 1.3 encryption (self-signed Ed25519 certificate).
-//! - Immediately after the QUIC bidirectional stream opens, Host and Receiver perform
-//!   mutual HMAC-SHA256 authentication bound to the TLS server certificate SHA-256
-//!   fingerprint and the user's shared PIN/secret.
+//! - Every connection uses TLS 1.3 encryption (self-signed Ed25519 certificate).
+//! - Immediately after the TLS handshake, Host and Receiver perform mutual HMAC-SHA256
+//!   authentication bound to the server's TLS certificate SHA-256 fingerprint and shared PIN.
 
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
@@ -14,24 +18,21 @@ use anyhow::{Context, Result, bail};
 use mdns_sd::{ServiceDaemon, ServiceEvent, ServiceInfo};
 use mylink_core::{DisplayInfo, PeerRole};
 use mylink_protocol::{
-    MAX_FRAME_LEN, PROTOCOL_VERSION, PointerDatagram, WireMessage, compute_auth_proof,
-    decode_payload, encode_frame, verify_auth_proof,
-};
-pub use quinn::Connection as QuicConnection;
-use quinn::congestion::{Controller, ControllerFactory};
-use quinn::{
-    ClientConfig, Connection, Endpoint, Incoming, RecvStream, SendStream, ServerConfig,
-    TransportConfig,
+    MAX_FRAME_LEN, PROTOCOL_VERSION, WireMessage, compute_auth_proof, decode_payload,
+    encode_frame, verify_auth_proof,
 };
 use rustls::DigitallySignedStruct;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
 use sha2::{Digest, Sha256};
+use socket2::{SockRef, TcpKeepalive};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf};
+use tokio::net::{TcpListener, TcpStream};
+use tokio_rustls::{TlsAcceptor, TlsConnector, TlsStream};
 use tracing::{debug, info, warn};
 
 pub const DEFAULT_PORT: u16 = 24800;
-pub const MDNS_SERVICE_TYPE: &str = "_mylink._udp.local.";
-const ALPN: &[u8] = b"mylink/1";
+pub const MDNS_SERVICE_TYPE: &str = "_mylink._tcp.local.";
 
 /// Discovered receiver on the local network.
 #[derive(Clone, Debug)]
@@ -40,71 +41,157 @@ pub struct DiscoveredPeer {
     pub addr: SocketAddr,
 }
 
-/// Active authenticated bidirectional framing stream over QUIC.
+/// Owned read half of an authenticated TLS 1.3 connection.
+pub struct WireReader {
+    inner: ReadHalf<TlsStream<TcpStream>>,
+}
+
+impl WireReader {
+    pub async fn recv_msg(&mut self) -> Result<WireMessage> {
+        read_frame(&mut self.inner).await
+    }
+}
+
+/// Owned write half of an authenticated TLS 1.3 connection.
+pub struct WireWriter {
+    inner: WriteHalf<TlsStream<TcpStream>>,
+}
+
+impl WireWriter {
+    pub async fn send_msg(&mut self, msg: &WireMessage) -> Result<()> {
+        write_frame(&mut self.inner, msg).await
+    }
+
+    pub async fn shutdown(&mut self) {
+        let _ = self.inner.shutdown().await;
+    }
+}
+
+/// Authenticated full-duplex TLS 1.3 channel over TCP.
 pub struct WireChannel {
-    /// Keeps the client UDP endpoint alive for the duration of the session.
-    pub _endpoint: Option<Endpoint>,
-    pub conn: Connection,
-    pub send: SendStream,
-    pub recv: RecvStream,
+    pub reader: WireReader,
+    pub writer: WireWriter,
     pub peer_name: String,
     pub peer_displays: Vec<DisplayInfo>,
+    pub remote_addr: SocketAddr,
 }
 
 impl WireChannel {
     pub async fn send_msg(&mut self, msg: &WireMessage) -> Result<()> {
-        write_frame(&mut self.send, msg).await
+        self.writer.send_msg(msg).await
     }
 
     pub async fn recv_msg(&mut self) -> Result<WireMessage> {
-        read_frame(&mut self.recv).await
+        self.reader.recv_msg().await
     }
 
-    /// Sends a 32-byte unreliable QUIC datagram (zero Head-of-Line blocking for mouse moves).
-    pub fn send_pointer_datagram(&self, dgram: &PointerDatagram) -> Result<()> {
-        let raw = dgram.encode();
-        self.conn
-            .send_datagram(raw.to_vec().into())
-            .context("QUIC send_datagram failed")?;
-        Ok(())
+    pub fn split(self) -> (WireReader, WireWriter) {
+        (self.reader, self.writer)
+    }
+}
+
+/// Receiver TCP + TLS 1.3 listener.
+pub struct ReceiverListener {
+    listener: TcpListener,
+    acceptor: TlsAcceptor,
+    cert_sha256: [u8; 32],
+}
+
+impl ReceiverListener {
+    pub fn bind(port: u16) -> Result<Self> {
+        let (tls_cfg, cert_sha256) = make_server_tls_config()?;
+        let bind_addr: SocketAddr = ([0, 0, 0, 0], port).into();
+        let std_listener = std::net::TcpListener::bind(bind_addr)
+            .with_context(|| format!("failed to bind TCP receiver on {bind_addr}"))?;
+        std_listener.set_nonblocking(true)?;
+        let listener = TcpListener::from_std(std_listener)?;
+        Ok(Self {
+            listener,
+            acceptor: TlsAcceptor::from(Arc::new(tls_cfg)),
+            cert_sha256,
+        })
     }
 
-    /// Receives the next valid `PointerDatagram` from the QUIC connection.
-    pub async fn recv_pointer_datagram(&self) -> Result<PointerDatagram> {
+    pub fn local_addr(&self) -> Result<SocketAddr> {
+        Ok(self.listener.local_addr()?)
+    }
+
+    pub fn acceptor(&self) -> TlsAcceptor {
+        self.acceptor.clone()
+    }
+
+    pub fn cert_sha256(&self) -> [u8; 32] {
+        self.cert_sha256
+    }
+
+    /// Accepts the next raw TCP connection (non-blocking with respect to TLS handshake).
+    pub async fn accept_raw(&self) -> Result<(TcpStream, SocketAddr)> {
+        let (stream, remote) = self.listener.accept().await?;
+        configure_tcp_stream(&stream);
+        Ok((stream, remote))
+    }
+
+    /// Accepts and authenticates one Windows Host connection sequentially (helper for tests).
+    pub async fn accept_host(
+        &self,
+        secret: &str,
+        local_displays: Vec<DisplayInfo>,
+    ) -> Result<WireChannel> {
         loop {
-            let bytes = self
-                .conn
-                .read_datagram()
-                .await
-                .context("QUIC read_datagram failed")?;
-            if let Some(dgram) = PointerDatagram::decode(&bytes) {
-                return Ok(dgram);
+            let (stream, remote) = self.accept_raw().await?;
+            match authenticate_incoming(
+                stream,
+                remote,
+                self.acceptor.clone(),
+                self.cert_sha256,
+                secret,
+                local_displays.clone(),
+            )
+            .await
+            {
+                Ok(ch) => return Ok(ch),
+                Err(e) => warn!("rejected incoming host {remote}: {e:#}"),
             }
         }
     }
 }
 
-/// Writes a length-prefixed `WireMessage` onto a QUIC `SendStream`.
-pub async fn write_frame(send: &mut SendStream, msg: &WireMessage) -> Result<()> {
+fn configure_tcp_stream(stream: &TcpStream) {
+    if let Err(e) = stream.set_nodelay(true) {
+        warn!("failed to set TCP_NODELAY: {e}");
+    }
+    let keepalive = TcpKeepalive::new()
+        .with_time(Duration::from_secs(5))
+        .with_interval(Duration::from_secs(1));
+    if let Err(e) = SockRef::from(stream).set_tcp_keepalive(&keepalive) {
+        debug!("failed to set TCP keepalive: {e}");
+    }
+}
+
+/// Writes a length-prefixed `WireMessage` onto an async stream and flushes immediately.
+pub async fn write_frame<W: AsyncWrite + Unpin>(writer: &mut W, msg: &WireMessage) -> Result<()> {
     let bytes = encode_frame(msg)?;
-    send.write_all(&bytes).await.context("QUIC write failed")?;
+    writer.write_all(&bytes).await.context("TLS write failed")?;
+    writer.flush().await.context("TLS flush failed")?;
     Ok(())
 }
 
-/// Reads a length-prefixed `WireMessage` from a QUIC `RecvStream`.
-pub async fn read_frame(recv: &mut RecvStream) -> Result<WireMessage> {
+/// Reads a length-prefixed `WireMessage` from an async stream.
+pub async fn read_frame<R: AsyncRead + Unpin>(reader: &mut R) -> Result<WireMessage> {
     let mut len_buf = [0u8; 4];
-    recv.read_exact(&mut len_buf)
+    reader
+        .read_exact(&mut len_buf)
         .await
-        .context("QUIC read frame length failed")?;
+        .context("TLS read frame length failed")?;
     let len = u32::from_be_bytes(len_buf) as usize;
     if len > MAX_FRAME_LEN {
         bail!("incoming frame too large: {len} bytes");
     }
     let mut payload = vec![0u8; len];
-    recv.read_exact(&mut payload)
+    reader
+        .read_exact(&mut payload)
         .await
-        .context("QUIC read frame payload failed")?;
+        .context("TLS read frame payload failed")?;
     Ok(decode_payload(&payload)?)
 }
 
@@ -113,71 +200,7 @@ fn ring_provider() -> Arc<rustls::crypto::CryptoProvider> {
     Arc::new(rustls::crypto::ring::default_provider())
 }
 
-/// Fixed congestion window for LAN interactive input so Wi-Fi packet loss or ECN
-/// bursts never collapse the congestion window into multi-second stalls.
-#[derive(Debug, Default)]
-struct FixedWindowConfig;
-
-impl ControllerFactory for FixedWindowConfig {
-    fn build(
-        self: Arc<Self>,
-        _now: std::time::Instant,
-        _current_mtu: u16,
-    ) -> Box<dyn Controller> {
-        Box::new(FixedWindow)
-    }
-}
-
-#[derive(Clone)]
-struct FixedWindow;
-
-impl Controller for FixedWindow {
-    fn on_congestion_event(
-        &mut self,
-        _now: std::time::Instant,
-        _sent: std::time::Instant,
-        _is_persistent_congestion: bool,
-        _lost_bytes: u64,
-    ) {
-    }
-    fn on_mtu_update(&mut self, _new_mtu: u16) {}
-    fn window(&self) -> u64 {
-        2 * 1024 * 1024
-    }
-    fn initial_window(&self) -> u64 {
-        2 * 1024 * 1024
-    }
-    fn clone_box(&self) -> Box<dyn Controller> {
-        Box::new(self.clone())
-    }
-    fn into_any(self: Box<Self>) -> Box<dyn std::any::Any> {
-        self
-    }
-}
-
-fn build_transport_config() -> Arc<TransportConfig> {
-    let mut transport = TransportConfig::default();
-    // Application heartbeats run every 2s. Use QUIC keepalive only as a fallback.
-    transport.keep_alive_interval(Some(Duration::from_secs(4)));
-    // The protocol uses exactly one bidirectional control stream.
-    transport.max_concurrent_bidi_streams(1u32.into());
-    transport.max_concurrent_uni_streams(0u32.into());
-    transport
-        .max_idle_timeout(Some(Duration::from_secs(10).try_into().unwrap()));
-    // Disable PMTUD probes and UDP GSO segmentation to avoid Windows Wi-Fi / virtual TUN
-    // driver stalls (e.g. WSAEHOSTUNREACH 10065 / blackhole MTU drops).
-    transport.mtu_discovery_config(None);
-    transport.enable_segmentation_offload(false);
-    // Keep interactive window steady across transient Wi-Fi packet drops.
-    transport.congestion_controller_factory(Arc::new(FixedWindowConfig));
-    transport.send_window(2 * 1024 * 1024);
-    transport.datagram_receive_buffer_size(Some(64 * 1024));
-    transport.datagram_send_buffer_size(16 * 1024);
-    Arc::new(transport)
-}
-
-/// Generates an ephemeral self-signed certificate and returns `(ServerConfig, cert_sha256)`.
-pub fn make_server_config() -> Result<(ServerConfig, [u8; 32])> {
+fn make_server_tls_config() -> Result<(rustls::ServerConfig, [u8; 32])> {
     let certified = rcgen::generate_simple_self_signed(vec!["mylink.local".to_string()])
         .context("failed to generate self-signed cert")?;
     let cert_der = CertificateDer::from(certified.cert.der().to_vec());
@@ -186,19 +209,13 @@ pub fn make_server_config() -> Result<(ServerConfig, [u8; 32])> {
     ));
     let cert_sha256: [u8; 32] = Sha256::digest(cert_der.as_ref()).into();
 
-    let mut tls = rustls::ServerConfig::builder_with_provider(ring_provider())
+    let tls = rustls::ServerConfig::builder_with_provider(ring_provider())
         .with_safe_default_protocol_versions()
         .context("TLS protocol versions failed")?
         .with_no_client_auth()
         .with_single_cert(vec![cert_der], key_der)
         .context("invalid TLS server cert")?;
-    tls.alpn_protocols = vec![ALPN.to_vec()];
-
-    let quic_crypto = quinn::crypto::rustls::QuicServerConfig::try_from(tls)
-        .context("failed to build QUIC server crypto")?;
-    let mut server_config = ServerConfig::with_crypto(Arc::new(quic_crypto));
-    server_config.transport_config(build_transport_config());
-    Ok((server_config, cert_sha256))
+    Ok((tls, cert_sha256))
 }
 
 /// Custom TLS verifier that records the peer's certificate SHA-256 fingerprint
@@ -260,32 +277,25 @@ impl ServerCertVerifier for CaptureCertVerifier {
     }
 }
 
-/// Starts a QUIC listener for the macOS Receiver.
-pub fn bind_receiver_endpoint(port: u16) -> Result<(Endpoint, [u8; 32])> {
-    let (server_cfg, cert_sha256) = make_server_config()?;
-    let bind_addr: SocketAddr = ([0, 0, 0, 0], port).into();
-    let endpoint = Endpoint::server(server_cfg, bind_addr)
-        .with_context(|| format!("failed to bind QUIC receiver on {bind_addr}"))?;
-    Ok((endpoint, cert_sha256))
-}
-
-/// Authenticates a single accepted QUIC `Incoming` connection from a Windows Host.
+/// Completes TLS 1.3 handshake and mutual PIN authentication for an incoming TCP connection.
 pub async fn authenticate_incoming(
-    incoming: Incoming,
-    cert_sha256: &[u8; 32],
+    stream: TcpStream,
+    remote: SocketAddr,
+    acceptor: TlsAcceptor,
+    cert_sha256: [u8; 32],
     secret: &str,
     local_displays: Vec<DisplayInfo>,
 ) -> Result<WireChannel> {
-    let remote = incoming.remote_address();
-    let conn = incoming
+    let tls_stream = tokio::time::timeout(Duration::from_secs(5), acceptor.accept(stream))
         .await
-        .with_context(|| format!("QUIC handshake from {remote} failed"))?;
-    let (mut send, mut recv) = conn
-        .accept_bi()
-        .await
-        .with_context(|| format!("accept_bi from {remote} failed"))?;
+        .with_context(|| format!("TLS handshake timeout from {remote}"))?
+        .with_context(|| format!("TLS handshake failed from {remote}"))?;
 
-    let hello = tokio::time::timeout(Duration::from_secs(5), read_frame(&mut recv))
+    let (read_half, write_half) = tokio::io::split(TlsStream::Server(tls_stream));
+    let mut reader = WireReader { inner: read_half };
+    let mut writer = WireWriter { inner: write_half };
+
+    let hello = tokio::time::timeout(Duration::from_secs(5), reader.recv_msg())
         .await
         .with_context(|| format!("Hello timeout from {remote}"))??;
 
@@ -297,94 +307,58 @@ pub async fn authenticate_incoming(
             auth_proof,
         } => {
             if version != PROTOCOL_VERSION {
-                let _ = write_frame(
-                    &mut send,
-                    &WireMessage::AuthReject {
+                let _ = writer
+                    .send_msg(&WireMessage::AuthReject {
                         reason: format!(
                             "protocol version mismatch: got {version}, expected {PROTOCOL_VERSION}"
                         ),
-                    },
-                )
-                .await;
+                    })
+                    .await;
                 bail!("protocol version mismatch from {remote}");
             }
-            if !verify_auth_proof(secret, cert_sha256, PeerRole::Host, &auth_proof) {
+            if !verify_auth_proof(secret, &cert_sha256, PeerRole::Host, &auth_proof) {
                 warn!("rejected host {device_name} ({remote}): invalid PIN/secret");
-                let _ = write_frame(
-                    &mut send,
-                    &WireMessage::AuthReject {
+                let _ = writer
+                    .send_msg(&WireMessage::AuthReject {
                         reason: "invalid PIN / secret".into(),
-                    },
-                )
-                .await;
+                    })
+                    .await;
                 bail!("invalid PIN/secret from {remote}");
             }
 
             let local_name = gethostname::gethostname().to_string_lossy().into_owned();
-            let resp_proof = compute_auth_proof(secret, cert_sha256, PeerRole::Receiver);
-            write_frame(
-                &mut send,
-                &WireMessage::Welcome {
+            let resp_proof = compute_auth_proof(secret, &cert_sha256, PeerRole::Receiver);
+            writer
+                .send_msg(&WireMessage::Welcome {
                     version: PROTOCOL_VERSION,
                     device_name: local_name,
                     displays: local_displays,
                     auth_proof: resp_proof,
-                },
-            )
-            .await?;
+                })
+                .await?;
 
             info!("authenticated host '{device_name}' from {remote}");
             Ok(WireChannel {
-                _endpoint: None,
-                conn,
-                send,
-                recv,
+                reader,
+                writer,
                 peer_name: device_name,
                 peer_displays: Vec::new(),
+                remote_addr: remote,
             })
         }
         other => bail!("unexpected first frame from {remote}: {other:?}"),
     }
 }
 
-/// Accepts and authenticates one Windows Host connection on the macOS Receiver.
-pub async fn accept_host(
-    endpoint: &Endpoint,
-    cert_sha256: &[u8; 32],
-    secret: &str,
-    local_displays: Vec<DisplayInfo>,
-) -> Result<WireChannel> {
-    loop {
-        let Some(incoming) = endpoint.accept().await else {
-            bail!("QUIC receiver endpoint closed");
-        };
-        match authenticate_incoming(incoming, cert_sha256, secret, local_displays.clone()).await {
-            Ok(ch) => return Ok(ch),
-            Err(e) => warn!("rejected incoming host: {e:#}"),
-        }
-    }
-}
-
-/// Probes the OS routing table to find the exact local IP reaching `target`,
-/// avoiding multi-homed / virtual TUN adapter source-IP confusion on Windows.
-fn local_bind_addr_for(target: SocketAddr) -> SocketAddr {
-    let probe_bind: SocketAddr = if target.is_ipv6() {
-        ([0u16; 8], 0).into()
-    } else {
-        ([0, 0, 0, 0], 0).into()
-    };
-    if let Ok(sock) = std::net::UdpSocket::bind(probe_bind) {
-        if sock.connect(target).is_ok() {
-            if let Ok(local) = sock.local_addr() {
-                return SocketAddr::new(local.ip(), 0);
-            }
-        }
-    }
-    probe_bind
-}
-
-/// Connects from the Windows Host to a macOS Receiver and performs mutual authentication.
+/// Connects from the Windows Host to a macOS Receiver over TCP + TLS 1.3 (`TCP_NODELAY`)
+/// and performs mutual PIN authentication.
 pub async fn connect_to_receiver(addr: SocketAddr, secret: &str) -> Result<WireChannel> {
+    let tcp = tokio::time::timeout(Duration::from_secs(5), TcpStream::connect(addr))
+        .await
+        .with_context(|| format!("timed out connecting TCP to {addr}"))?
+        .with_context(|| format!("TCP connect to {addr} failed"))?;
+    configure_tcp_stream(&tcp);
+
     let provider = ring_provider();
     let observed_sha256 = Arc::new(Mutex::new(None));
     let verifier = Arc::new(CaptureCertVerifier {
@@ -392,30 +366,19 @@ pub async fn connect_to_receiver(addr: SocketAddr, secret: &str) -> Result<WireC
         observed_sha256: observed_sha256.clone(),
     });
 
-    let mut tls = rustls::ClientConfig::builder_with_provider(provider)
+    let tls_cfg = rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .context("TLS protocol versions failed")?
         .dangerous()
         .with_custom_certificate_verifier(verifier)
         .with_no_client_auth();
-    tls.alpn_protocols = vec![ALPN.to_vec()];
 
-    let quic_crypto = quinn::crypto::rustls::QuicClientConfig::try_from(tls)
-        .context("failed to build QUIC client crypto")?;
-    let mut client_cfg = ClientConfig::new(Arc::new(quic_crypto));
-    client_cfg.transport_config(build_transport_config());
-
-    let bind_addr = local_bind_addr_for(addr);
-    let mut endpoint = Endpoint::client(bind_addr)
-        .with_context(|| format!("failed to create QUIC client endpoint on {bind_addr}"))?;
-    endpoint.set_default_client_config(client_cfg);
-
-    let conn = tokio::time::timeout(
-        Duration::from_secs(5),
-        endpoint.connect(addr, "mylink.local")?,
-    )
-    .await
-    .with_context(|| format!("timed out connecting to {addr}"))??;
+    let connector = TlsConnector::from(Arc::new(tls_cfg));
+    let server_name = ServerName::try_from("mylink.local").expect("valid DNS name");
+    let tls_stream = tokio::time::timeout(Duration::from_secs(5), connector.connect(server_name, tcp))
+        .await
+        .with_context(|| format!("TLS handshake timeout with {addr}"))?
+        .with_context(|| format!("TLS handshake failed with {addr}"))?;
 
     let cert_sha256 = observed_sha256
         .lock()
@@ -423,21 +386,22 @@ pub async fn connect_to_receiver(addr: SocketAddr, secret: &str) -> Result<WireC
         .and_then(|g| *g)
         .context("missing peer TLS certificate fingerprint")?;
 
-    let (mut send, mut recv) = conn.open_bi().await?;
+    let (read_half, write_half) = tokio::io::split(TlsStream::Client(tls_stream));
+    let mut reader = WireReader { inner: read_half };
+    let mut writer = WireWriter { inner: write_half };
+
     let local_name = gethostname::gethostname().to_string_lossy().into_owned();
     let proof = compute_auth_proof(secret, &cert_sha256, PeerRole::Host);
-    write_frame(
-        &mut send,
-        &WireMessage::Hello {
+    writer
+        .send_msg(&WireMessage::Hello {
             version: PROTOCOL_VERSION,
             device_name: local_name,
             role: PeerRole::Host,
             auth_proof: proof,
-        },
-    )
-    .await?;
+        })
+        .await?;
 
-    let reply = tokio::time::timeout(Duration::from_secs(5), read_frame(&mut recv))
+    let reply = tokio::time::timeout(Duration::from_secs(5), reader.recv_msg())
         .await
         .context("timed out waiting for Welcome")??;
 
@@ -455,16 +419,15 @@ pub async fn connect_to_receiver(addr: SocketAddr, secret: &str) -> Result<WireC
                 bail!("receiver mutual authentication failed (possible MITM or wrong PIN)");
             }
             info!(
-                "connected & authenticated to receiver '{device_name}' ({addr}), {} display(s)",
+                "connected & authenticated (TCP+TLS1.3) to receiver '{device_name}' ({addr}), {} display(s)",
                 displays.len()
             );
             Ok(WireChannel {
-                _endpoint: Some(endpoint),
-                conn,
-                send,
-                recv,
+                reader,
+                writer,
                 peer_name: device_name,
                 peer_displays: displays,
+                remote_addr: addr,
             })
         }
         WireMessage::AuthReject { reason } => bail!("receiver rejected connection: {reason}"),
@@ -472,7 +435,7 @@ pub async fn connect_to_receiver(addr: SocketAddr, secret: &str) -> Result<WireC
     }
 }
 
-/// Advertises the macOS Receiver via mDNS (`_mylink._udp.local.`).
+/// Advertises the macOS Receiver via mDNS (`_mylink._tcp.local.`).
 pub struct MdnsAdvertiser {
     _daemon: ServiceDaemon,
 }
@@ -497,11 +460,11 @@ impl MdnsAdvertiser {
             &host_fqdn,
             "",
             port,
-            &[("role", "receiver"), ("v", "1")][..],
+            &[("role", "receiver"), ("v", "1"), ("transport", "tcp-tls")][..],
         )?
         .enable_addr_auto();
         daemon.register(info)?;
-        info!("mDNS advertising {instance} on UDP port {port}");
+        info!("mDNS advertising {instance} on TCP port {port}");
         Ok(Self { _daemon: daemon })
     }
 }
@@ -550,9 +513,9 @@ mod tests {
     use mylink_core::{KeyCode, Rect};
 
     #[tokio::test]
-    async fn quic_mutual_auth_and_input_roundtrip() {
-        let (endpoint, cert_sha256) = bind_receiver_endpoint(0).unwrap();
-        let addr: SocketAddr = ([127, 0, 0, 1], endpoint.local_addr().unwrap().port()).into();
+    async fn tcp_tls_mutual_auth_and_input_roundtrip() {
+        let listener = ReceiverListener::bind(0).unwrap();
+        let addr: SocketAddr = ([127, 0, 0, 1], listener.local_addr().unwrap().port()).into();
         let displays = vec![DisplayInfo {
             id: "mac-main".into(),
             name: "MacBook Pro".into(),
@@ -562,16 +525,13 @@ mod tests {
         }];
 
         let server = tokio::spawn({
-            let endpoint = endpoint.clone();
             let displays = displays.clone();
             async move {
-                let mut ch = accept_host(&endpoint, &cert_sha256, "482910", displays)
-                    .await
-                    .unwrap();
+                let mut ch = listener.accept_host("482910", displays).await.unwrap();
                 let m1 = ch.recv_msg().await.unwrap();
                 let m2 = ch.recv_msg().await.unwrap();
-                let d1 = ch.recv_pointer_datagram().await.unwrap();
-                (m1, m2, d1)
+                let m3 = ch.recv_msg().await.unwrap();
+                (m1, m2, m3)
             }
         });
 
@@ -588,104 +548,87 @@ mod tests {
             x: 10.0,
             y: 491.0,
         };
-        let key = WireMessage::Key {
+        let mv = WireMessage::PointerMove {
             epoch: 1,
-            code: KeyCode::LEFT_GUI,
-            pressed: true,
-        };
-        let dgram = PointerDatagram {
-            epoch: 1,
-            seq: 42,
             x: 256.5,
             y: 300.25,
             dx: 3.5,
             dy: -1.5,
         };
+        let key = WireMessage::Key {
+            epoch: 1,
+            code: KeyCode::LEFT_GUI,
+            pressed: true,
+        };
         client.send_msg(&enter).await.unwrap();
+        client.send_msg(&mv).await.unwrap();
         client.send_msg(&key).await.unwrap();
-        client.send_pointer_datagram(&dgram).unwrap();
 
-        let (r1, r2, rd1) = server.await.unwrap();
+        let (r1, r2, r3) = server.await.unwrap();
         assert_eq!(r1, enter);
-        assert_eq!(r2, key);
-        assert_eq!(rd1, dgram);
+        assert_eq!(r2, mv);
+        assert_eq!(r3, key);
     }
 
     #[tokio::test]
-    async fn concurrent_datagrams_and_reliable_frames_never_corrupt_stream() {
-        let (endpoint, cert_sha256) = bind_receiver_endpoint(0).unwrap();
-        let addr: SocketAddr = ([127, 0, 0, 1], endpoint.local_addr().unwrap().port()).into();
+    async fn full_duplex_high_rate_moves_and_heartbeats() {
+        let listener = ReceiverListener::bind(0).unwrap();
+        let addr: SocketAddr = ([127, 0, 0, 1], listener.local_addr().unwrap().port()).into();
 
-        let server = tokio::spawn({
-            let endpoint = endpoint.clone();
-            async move {
-                let mut ch = accept_host(&endpoint, &cert_sha256, "999888", vec![])
-                    .await
-                    .unwrap();
-                let conn_dg = ch.conn.clone();
-                let dg_task = tokio::spawn(async move {
-                    let mut count = 0usize;
-                    while let Ok(b) = conn_dg.read_datagram().await {
-                        if PointerDatagram::decode(&b).is_some() {
-                            count += 1;
+        let server = tokio::spawn(async move {
+            let ch = listener.accept_host("999888", vec![]).await.unwrap();
+            let (mut reader, mut writer) = ch.split();
+            let mut moves = 0usize;
+            let mut pings = 0usize;
+            while let Ok(msg) = reader.recv_msg().await {
+                match msg {
+                    WireMessage::Ping { seq } => {
+                        pings += 1;
+                        writer.send_msg(&WireMessage::Pong { seq }).await.unwrap();
+                        if pings == 100 && moves == 500 {
+                            break;
                         }
                     }
-                    count
-                });
-
-                let mut reliable_count = 0usize;
-                for expected in 1..=200u64 {
-                    let msg = read_frame(&mut ch.recv).await.unwrap();
-                    match msg {
-                        WireMessage::Ping { seq } => {
-                            assert_eq!(seq, expected);
-                            write_frame(&mut ch.send, &WireMessage::Pong { seq })
-                                .await
-                                .unwrap();
-                            reliable_count += 1;
+                    WireMessage::PointerMove { .. } => {
+                        moves += 1;
+                        if pings == 100 && moves == 500 {
+                            break;
                         }
-                        other => panic!("unexpected msg: {other:?}"),
                     }
-                }
-                dg_task.abort();
-                reliable_count
-            }
-        });
-
-        let client = connect_to_receiver(addr, "999888").await.unwrap();
-        let conn_dg = client.conn.clone();
-        let dg_sender = tokio::spawn(async move {
-            for seq in 1..=500u64 {
-                let dg = PointerDatagram {
-                    epoch: 1,
-                    seq,
-                    x: seq as f32,
-                    y: seq as f32,
-                    dx: 1.0,
-                    dy: 1.0,
-                };
-                let _ = conn_dg.send_datagram(dg.encode().to_vec().into());
-                if seq % 20 == 0 {
-                    tokio::task::yield_now().await;
+                    _ => {}
                 }
             }
+            (moves, pings)
         });
 
-        let mut recv = client.recv;
-        let mut send = client.send;
-        let reader = tokio::spawn(async move {
-            for expected in 1..=200u64 {
-                let msg = read_frame(&mut recv).await.unwrap();
+        let ch = connect_to_receiver(addr, "999888").await.unwrap();
+        let (mut reader, mut writer) = ch.split();
+        let reader_task = tokio::spawn(async move {
+            for expected in 1..=100u64 {
+                let msg = reader.recv_msg().await.unwrap();
                 assert_eq!(msg, WireMessage::Pong { seq: expected });
             }
         });
-        for seq in 1..=200u64 {
-            write_frame(&mut send, &WireMessage::Ping { seq })
+
+        for i in 1..=500u64 {
+            writer
+                .send_msg(&WireMessage::PointerMove {
+                    epoch: 1,
+                    x: i as f64,
+                    y: i as f64,
+                    dx: 1.0,
+                    dy: 1.0,
+                })
                 .await
                 .unwrap();
+            if i % 5 == 0 {
+                writer
+                    .send_msg(&WireMessage::Ping { seq: i / 5 })
+                    .await
+                    .unwrap();
+            }
         }
-        dg_sender.await.unwrap();
-        reader.await.unwrap();
-        assert_eq!(server.await.unwrap(), 200);
+        reader_task.await.unwrap();
+        assert_eq!(server.await.unwrap(), (500, 100));
     }
 }

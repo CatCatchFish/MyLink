@@ -34,7 +34,7 @@ impl Default for RouterConfig {
             keymap: KeyMapPreset::CtrlAsCmd,
             pointer_speed: 1.0,
             scroll_speed: 1.0,
-            edge_resistance_px: 6.0,
+            edge_resistance_px: 2.0,
         }
     }
 }
@@ -158,7 +158,7 @@ impl HostRouter {
             return;
         }
         if self.remote_focus {
-            let return_pos = self.map_mac_to_win_return(self.remote_cursor);
+            let return_pos = self.map_mac_to_win_return(self.remote_cursor, 0.0);
             self.leave_remote(return_pos);
         } else if let Some(ref mac) = self.mac_geom {
             let entry = mac.primary_bounds().center();
@@ -308,21 +308,51 @@ impl HostRouter {
             };
 
             let u = self.win_geom.union_bounds();
-            let (at_edge, outward) = match self.cfg.mac_edge {
-                EdgeSide::Right => (pos.x >= u.right() - 2.0, dx),
-                EdgeSide::Left => (pos.x <= u.left() + 1.0, -dx),
-                EdgeSide::Top => (pos.y <= u.top() + 1.0, -dy),
-                EdgeSide::Bottom => (pos.y >= u.bottom() - 2.0, dy),
+            let proposed = Point::new(pos.x + dx, pos.y + dy);
+
+            // Only trigger crossing when the proposed cursor step actually crosses
+            // past the configured outer boundary of the Windows desktop.
+            let outward = match self.cfg.mac_edge {
+                EdgeSide::Right if dx > 0.0 => {
+                    if pos.x >= u.right() - 1.5 {
+                        dx
+                    } else {
+                        (proposed.x - (u.right() - 1.0)).max(0.0)
+                    }
+                }
+                EdgeSide::Left if dx < 0.0 => {
+                    if pos.x <= u.left() + 0.5 {
+                        -dx
+                    } else {
+                        (u.left() - proposed.x).max(0.0)
+                    }
+                }
+                EdgeSide::Top if dy < 0.0 => {
+                    if pos.y <= u.top() + 0.5 {
+                        -dy
+                    } else {
+                        (u.top() - proposed.y).max(0.0)
+                    }
+                }
+                EdgeSide::Bottom if dy > 0.0 => {
+                    if pos.y >= u.bottom() - 1.5 {
+                        dy
+                    } else {
+                        (proposed.y - (u.bottom() - 1.0)).max(0.0)
+                    }
+                }
+                _ => 0.0,
             };
 
-            if at_edge && outward > 0.0 {
+            if outward > 0.0 {
                 self.edge_push_acc += outward;
                 if self.edge_push_acc >= self.cfg.edge_resistance_px {
-                    let entry = self.map_win_to_mac_entry(pos);
+                    let overshoot = (self.edge_push_acc - self.cfg.edge_resistance_px).min(24.0);
+                    let entry = self.map_win_to_mac_entry(pos, overshoot);
                     self.enter_remote(entry);
                     return Disposition::Swallow;
                 }
-            } else if !at_edge {
+            } else {
                 self.edge_push_acc = 0.0;
             }
             Disposition::Pass
@@ -341,27 +371,48 @@ impl HostRouter {
 
             // Do not cross back while dragging on macOS (any remote mouse button held).
             let any_remote_button = self.pressed_buttons.values().any(|&is_remote| is_remote);
-            let crossed_back = if any_remote_button {
-                false
+            let overshoot = if any_remote_button {
+                0.0
             } else {
                 match return_edge {
-                    EdgeSide::Left => raw_next.x < mac_union.left() && sdx < 0.0,
-                    EdgeSide::Right => raw_next.x >= mac_union.right() && sdx > 0.0,
-                    EdgeSide::Top => raw_next.y < mac_union.top() && sdy < 0.0,
-                    EdgeSide::Bottom => raw_next.y >= mac_union.bottom() && sdy > 0.0,
+                    EdgeSide::Left if sdx < 0.0 => {
+                        if self.remote_cursor.x <= mac_union.left() + 0.5 {
+                            -sdx
+                        } else {
+                            (mac_union.left() - raw_next.x).max(0.0)
+                        }
+                    }
+                    EdgeSide::Right if sdx > 0.0 => {
+                        if self.remote_cursor.x >= mac_union.right() - 1.5 {
+                            sdx
+                        } else {
+                            (raw_next.x - (mac_union.right() - 1.0)).max(0.0)
+                        }
+                    }
+                    EdgeSide::Top if sdy < 0.0 => {
+                        if self.remote_cursor.y <= mac_union.top() + 0.5 {
+                            -sdy
+                        } else {
+                            (mac_union.top() - raw_next.y).max(0.0)
+                        }
+                    }
+                    EdgeSide::Bottom if sdy > 0.0 => {
+                        if self.remote_cursor.y >= mac_union.bottom() - 1.5 {
+                            sdy
+                        } else {
+                            (raw_next.y - (mac_union.bottom() - 1.0)).max(0.0)
+                        }
+                    }
+                    _ => 0.0,
                 }
             };
 
-            if crossed_back {
-                let overshoot = match return_edge {
-                    EdgeSide::Left => mac_union.left() - raw_next.x,
-                    EdgeSide::Right => raw_next.x - mac_union.right(),
-                    EdgeSide::Top => mac_union.top() - raw_next.y,
-                    EdgeSide::Bottom => raw_next.y - mac_union.bottom(),
-                };
-                self.edge_push_acc += overshoot.max(1.0);
-                if self.edge_push_acc >= self.cfg.edge_resistance_px * scale.max(0.5) {
-                    let return_pos = self.map_mac_to_win_return(self.remote_cursor);
+            if overshoot > 0.0 {
+                self.edge_push_acc += overshoot;
+                let threshold = self.cfg.edge_resistance_px * scale.max(0.5);
+                if self.edge_push_acc >= threshold {
+                    let carry_win = ((self.edge_push_acc - threshold) / scale.max(0.25)).min(24.0);
+                    let return_pos = self.map_mac_to_win_return(self.remote_cursor, carry_win);
                     self.leave_remote(return_pos);
                     return Disposition::Swallow;
                 }
@@ -467,58 +518,61 @@ impl HostRouter {
         (mac_h / win_h) * self.cfg.pointer_speed
     }
 
-    fn map_win_to_mac_entry(&self, win_pos: Point) -> Point {
+    fn map_win_to_mac_entry(&self, win_pos: Point, overshoot_win: f64) -> Point {
         let Some(ref mac) = self.mac_geom else {
             return Point::default();
         };
+        let scale = self.effective_pointer_scale(mac);
+        let carry = (overshoot_win * scale).clamp(0.0, 24.0);
         let wu = self.win_geom.union_bounds();
         let mu = mac.union_bounds();
 
         let p = match self.cfg.mac_edge {
             EdgeSide::Right => {
                 let ratio = ((win_pos.y - wu.top()) / wu.h.max(1.0)).clamp(0.0, 1.0);
-                Point::new(mu.left() + 1.0, mu.top() + ratio * mu.h)
+                Point::new(mu.left() + 1.0 + carry, mu.top() + ratio * mu.h)
             }
             EdgeSide::Left => {
                 let ratio = ((win_pos.y - wu.top()) / wu.h.max(1.0)).clamp(0.0, 1.0);
-                Point::new(mu.right() - 2.0, mu.top() + ratio * mu.h)
+                Point::new(mu.right() - 2.0 - carry, mu.top() + ratio * mu.h)
             }
             EdgeSide::Top => {
                 let ratio = ((win_pos.x - wu.left()) / wu.w.max(1.0)).clamp(0.0, 1.0);
-                Point::new(mu.left() + ratio * mu.w, mu.bottom() - 2.0)
+                Point::new(mu.left() + ratio * mu.w, mu.bottom() - 2.0 - carry)
             }
             EdgeSide::Bottom => {
                 let ratio = ((win_pos.x - wu.left()) / wu.w.max(1.0)).clamp(0.0, 1.0);
-                Point::new(mu.left() + ratio * mu.w, mu.top() + 1.0)
+                Point::new(mu.left() + ratio * mu.w, mu.top() + 1.0 + carry)
             }
         };
         mac.clamp_to_nearest_display(p)
     }
 
-    fn map_mac_to_win_return(&self, mac_pos: Point) -> Point {
+    fn map_mac_to_win_return(&self, mac_pos: Point, carry_win: f64) -> Point {
         let wu = self.win_geom.union_bounds();
         let mu = self
             .mac_geom
             .as_ref()
             .map(|g| g.union_bounds())
             .unwrap_or(wu);
+        let inset = 3.0 + carry_win.clamp(0.0, 24.0);
 
         let p = match self.cfg.mac_edge {
             EdgeSide::Right => {
                 let ratio = ((mac_pos.y - mu.top()) / mu.h.max(1.0)).clamp(0.0, 1.0);
-                Point::new(wu.right() - 4.0, wu.top() + ratio * wu.h)
+                Point::new(wu.right() - inset, wu.top() + ratio * wu.h)
             }
             EdgeSide::Left => {
                 let ratio = ((mac_pos.y - mu.top()) / mu.h.max(1.0)).clamp(0.0, 1.0);
-                Point::new(wu.left() + 4.0, wu.top() + ratio * wu.h)
+                Point::new(wu.left() + inset, wu.top() + ratio * wu.h)
             }
             EdgeSide::Top => {
                 let ratio = ((mac_pos.x - mu.left()) / mu.w.max(1.0)).clamp(0.0, 1.0);
-                Point::new(wu.left() + ratio * wu.w, wu.top() + 4.0)
+                Point::new(wu.left() + ratio * wu.w, wu.top() + inset)
             }
             EdgeSide::Bottom => {
                 let ratio = ((mac_pos.x - mu.left()) / mu.w.max(1.0)).clamp(0.0, 1.0);
-                Point::new(wu.left() + ratio * wu.w, wu.bottom() - 4.0)
+                Point::new(wu.left() + ratio * wu.w, wu.bottom() - inset)
             }
         };
         self.win_geom.clamp_to_nearest_display(p)
@@ -732,5 +786,41 @@ mod tests {
             cursor: None,
         });
         assert!(router.is_remote());
+    }
+
+    #[test]
+    fn fast_swipe_near_left_edge_enters_at_mac_right_edge_and_never_mid_screen() {
+        let (win, mac) = test_geoms();
+        let mut router = HostRouter::new(
+            RouterConfig {
+                mac_edge: EdgeSide::Left,
+                edge_resistance_px: 2.0,
+                ..Default::default()
+            },
+            win,
+        );
+        router.on_peer_connected(mac);
+
+        // Fast movement in the middle of Windows screen must NEVER cross.
+        let d = router.on_local_event(&CapturedEvent {
+            event: InputEvent::PointerDelta { dx: -300.0, dy: 0.0 },
+            cursor: Some(Point::new(800.0, 720.0)),
+        });
+        assert_eq!(d, Disposition::Pass);
+        assert!(!router.is_remote());
+
+        // Fast swipe from x=10 with dx=-20 crosses Left edge smoothly and enters near Mac right edge.
+        let d = router.on_local_event(&CapturedEvent {
+            event: InputEvent::PointerDelta { dx: -20.0, dy: 0.0 },
+            cursor: Some(Point::new(10.0, 720.0)),
+        });
+        assert_eq!(d, Disposition::Swallow);
+        assert!(router.is_remote());
+        // Must appear near Mac right edge (1512), never teleported into the middle!
+        assert!(
+            router.remote_cursor().x > 1480.0 && router.remote_cursor().x <= 1511.0,
+            "unexpected mac entry x={}",
+            router.remote_cursor().x
+        );
     }
 }
