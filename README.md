@@ -1,8 +1,31 @@
 # MyLink
 
-把键盘和鼠标接在 Windows 上，通过局域网控制 Mac。支持从 Windows 四个方向中的一个穿屏，再沿原边返回。当前只支持 Windows 主控、macOS 接收。两端请使用同一版源码。
+把键盘和鼠标接在 Windows 上，通过局域网控制 Mac。支持从 Windows 四个方向中的一个穿屏，再沿原边返回。提供**桌面端（`mylink-app`）**与**命令行端（`mylink`）**两种运行方式，两端请使用同一版源码。
 
-## 启动
+## 桌面端（推荐，Windows 系统托盘 + macOS 菜单栏）
+
+### 1. macOS 接收端桌面应用
+
+```bash
+git pull --ff-only origin main
+cargo build --locked --release --bin mylink-app
+./target/release/mylink-app
+```
+
+- 自动生成并记住固定 6 位配对 PIN（配置保存在 `~/Library/Application Support/MyLink/config.json`），支持一键复制、自定义端口、查看本机局域网 IP、检测并一键跳转「辅助功能」授权页面。
+- 关闭窗口自动最小化到 macOS 顶部菜单栏，后台持续监听。
+
+### 2. Windows 主控端桌面应用
+
+```powershell
+cargo build --locked --release --bin mylink-app
+.\target\release\mylink-app.exe
+```
+
+- **系统托盘**：关闭窗口自动隐藏到右下角系统托盘（无黑框控制台），单击/双击托盘图标恢复窗口，右键支持「暂停/恢复穿屏」「切换屏幕」「退出」。
+- **可视化拖拽屏幕布局**：直接在界面上拖动 `macOS` 屏幕到 Windows 的左/右/上/下四侧，并可上下/左右微调偏移量，修改即时生效无需重连；所有配置自动保存到 `%APPDATA%\MyLink\config.json`。
+
+## 命令行启动
 
 ### 1. 在 Mac 上启动接收端
 
@@ -74,19 +97,18 @@ cargo test --locked -p mylink-cli --test receiver -- --ignored
 
 ### Mac 本地平滑
 
-使用 80 毫秒合并发送时，建议在 Mac 上运行以下命令。更新前先按 Ctrl+C 退出旧接收端。
+使用 80 毫秒合并发送时，Windows 会把 80 毫秒内的轨迹按 16 毫秒自动采样为多段路径点打包在同一次 TLS 写入中发送（不增加发包频率），Mac 端默认自动平滑并按 120 Hz（8.33 ms）连续插值回放。更新前先按 Ctrl+C 退出旧接收端：
 
 ```bash
 git pull --ff-only origin main
 cargo build --locked --release --bin mylink
-./target/release/mylink receiver --smooth-ms 64
+./target/release/mylink receiver
 ```
 
-在 64 毫秒平滑模式下，接收端把较大移动分成 5 步。起步和反向时第一步完成 55%，连续同向时第一步完成 32%，其余 4 步间隔约 16 毫秒。每个轴都不超过 3 个逻辑点的微调直接到位。不会额外发送网络消息。新的移动会接替尚未完成的移动。点击、滚动、按键和拖拽松开前先到达目标位置。切屏或断线时停止补间，静止时没有刷新定时器。
-
+- 省略 `--smooth-ms` 时自动跟踪实测包间隔（80 毫秒批处理下约 83 毫秒匀速平滑，消除包间停顿与锯齿感），空闲后首次移动和 2 像素以内的微调立即响应，高速直连流不做多余缓冲。
+- Mac 注入线程会自动提升至 `QOS_CLASS_USER_INTERACTIVE`，降低后台定时器合并造成的帧抖动；静止时无定时唤醒。
 - 滚轮按方向和轴合并，半格以下的细小滚动直接处理。较大滚动收到后先执行一半，余量分 2 至 3 步完成。反转、切换修饰键或移动指针时先结清上一段滚动。设置 `--smooth-ms 0` 也会关闭滚轮平滑。
-- 省略 `--smooth-ms` 时按相邻移动的到达间隔自动调节，快速输入直接发送到系统。
-- `--smooth-ms 32` 会缩短跟手延迟，`--smooth-ms 0` 关闭平滑。固定时长可设为 0 到 80 毫秒，向下取整到 16 毫秒的倍数。
+- 如需手动指定平滑时长，可传入 `--smooth-ms`（0 到 120 毫秒，0 关闭平滑）。
 - 如果要让已运行的 Windows 主控自动重连，Mac 重启时用 `--pin` 指定两端先前使用的同一配对码。省略该选项会生成新码，需要在 Windows 主控端更新。
 - 用 `cargo test --locked -p mylink-cli --bin mylink smooth_over_batched_tls -- --ignored --nocapture` 可检查本机 TLS 回环下的输出频率和累计位移，无需注入系统事件。
 

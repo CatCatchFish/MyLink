@@ -25,6 +25,9 @@ pub struct RouterConfig {
     pub scroll_speed: f64,
     /// Outward pixels required at the edge before crossing (reduces accidental edge jumps).
     pub edge_resistance_px: f64,
+    /// Normalized alignment shift of macOS along the shared edge (`-0.85..=0.85`, `0.0` = aligned).
+    /// Positive shifts macOS down (for Left/Right edges) or right (for Top/Bottom edges).
+    pub edge_offset: f64,
 }
 
 impl Default for RouterConfig {
@@ -35,6 +38,7 @@ impl Default for RouterConfig {
             pointer_speed: 1.0,
             scroll_speed: 1.0,
             edge_resistance_px: 2.0,
+            edge_offset: 0.0,
         }
     }
 }
@@ -68,6 +72,7 @@ pub struct HostRouter {
     win_geom: DesktopGeometry,
     mac_geom: Option<DesktopGeometry>,
     connected: bool,
+    paused: bool,
     remote_focus: bool,
     epoch: u64,
     /// Tracked cursor position on macOS while `remote_focus == true`.
@@ -91,6 +96,7 @@ impl HostRouter {
             win_geom,
             mac_geom: None,
             connected: false,
+            paused: false,
             remote_focus: false,
             epoch: 0,
             remote_cursor: Point::default(),
@@ -110,12 +116,47 @@ impl HostRouter {
         self.connected
     }
 
+    pub fn is_paused(&self) -> bool {
+        self.paused
+    }
+
+    pub fn set_paused(&mut self, paused: bool) {
+        self.paused = paused;
+        self.edge_push_acc = 0.0;
+        if paused && self.remote_focus {
+            let return_pos = self.map_mac_to_win_return(self.remote_cursor);
+            self.leave_remote(return_pos);
+        }
+    }
+
     pub fn epoch(&self) -> u64 {
         self.epoch
     }
 
     pub fn remote_cursor(&self) -> Point {
         self.remote_cursor
+    }
+
+    pub fn config(&self) -> &RouterConfig {
+        &self.cfg
+    }
+
+    pub fn update_config(&mut self, mut cfg: RouterConfig) {
+        cfg.edge_offset = if cfg.edge_offset.is_finite() {
+            cfg.edge_offset.clamp(-0.85, 0.85)
+        } else {
+            0.0
+        };
+        self.cfg = cfg;
+        self.edge_push_acc = 0.0;
+    }
+
+    pub fn win_geometry(&self) -> &DesktopGeometry {
+        &self.win_geom
+    }
+
+    pub fn mac_geometry(&self) -> Option<&DesktopGeometry> {
+        self.mac_geom.as_ref()
     }
 
     pub fn take_outputs(&mut self) -> std::vec::Drain<'_, RouterOutput> {
@@ -159,7 +200,7 @@ impl HostRouter {
 
     /// Toggle focus programmatically (e.g., via shortcut).
     pub fn toggle_focus(&mut self) {
-        if !self.connected || (!self.remote_focus && !self.pressed_buttons.is_empty()) {
+        if !self.connected || self.paused || (!self.remote_focus && !self.pressed_buttons.is_empty()) {
             return;
         }
         if self.remote_focus {
@@ -307,7 +348,7 @@ impl HostRouter {
     }
 
     fn handle_pointer(&mut self, dx: f64, dy: f64, cursor: Option<Point>) -> Disposition {
-        if !self.connected {
+        if !self.connected || self.paused {
             return Disposition::Pass;
         }
 
@@ -368,6 +409,7 @@ impl HostRouter {
                         self.mac_geom.as_ref().unwrap(),
                         self.cfg.mac_edge,
                         crossing,
+                        -self.cfg.edge_offset,
                     );
                     self.enter_remote(entry);
                     return Disposition::Swallow;
@@ -556,6 +598,7 @@ impl HostRouter {
             &self.win_geom,
             self.cfg.mac_edge.opposite(),
             mac_pos,
+            self.cfg.edge_offset,
         )
     }
 
@@ -590,18 +633,40 @@ fn edge_intersection(r: Rect, side: EdgeSide, from: Point, to: Point) -> Point {
     })
 }
 
-fn opposite_edge(source: Rect, dest: &DesktopGeometry, side: EdgeSide, crossing: Point) -> Point {
+fn opposite_edge(
+    source: Rect,
+    dest: &DesktopGeometry,
+    side: EdgeSide,
+    crossing: Point,
+    offset: f64,
+) -> Point {
     let d = dest.union_bounds();
-    let map = |v: f64, a: f64, len: f64, b: f64, size: f64| {
-        b + ((v - a) / (len - 1.).max(1.)).clamp(0., 1.) * (size - 1.).max(0.)
+    let shift = if offset.is_finite() {
+        offset.clamp(-0.85, 0.85)
+    } else {
+        0.0
     };
-    let x = map(crossing.x, source.left(), source.w, d.left(), d.w);
-    let y = map(crossing.y, source.top(), source.h, d.top(), d.h);
+    let map = |v: f64, a: f64, len: f64, b: f64, size: f64, delta: f64| {
+        let norm = ((v - a) / (len - 1.).max(1.) + delta).clamp(0., 1.);
+        b + norm * (size - 1.).max(0.)
+    };
     let entry = match side {
-        EdgeSide::Left => Point::new(d.right() - 1., y),
-        EdgeSide::Right => Point::new(d.left(), y),
-        EdgeSide::Top => Point::new(x, d.bottom() - 1.),
-        EdgeSide::Bottom => Point::new(x, d.top()),
+        EdgeSide::Left => Point::new(
+            d.right() - 1.,
+            map(crossing.y, source.top(), source.h, d.top(), d.h, shift),
+        ),
+        EdgeSide::Right => Point::new(
+            d.left(),
+            map(crossing.y, source.top(), source.h, d.top(), d.h, shift),
+        ),
+        EdgeSide::Top => Point::new(
+            map(crossing.x, source.left(), source.w, d.left(), d.w, shift),
+            d.bottom() - 1.,
+        ),
+        EdgeSide::Bottom => Point::new(
+            map(crossing.x, source.left(), source.w, d.left(), d.w, shift),
+            d.top(),
+        ),
     };
     dest.clamp_to_nearest_display(entry)
 }
@@ -997,9 +1062,65 @@ mod tests {
             (EdgeSide::Bottom, Point::new(-1., -900.)),
         ] {
             assert_eq!(
-                opposite_edge(r, &mac, side, Point::new(r.right() - 1., r.bottom() - 1.)),
+                opposite_edge(
+                    r,
+                    &mac,
+                    side,
+                    Point::new(r.right() - 1., r.bottom() - 1.),
+                    0.0
+                ),
                 expected
             );
         }
+    }
+
+    #[test]
+    fn edge_offset_aligns_crossing_symmetrically_and_updates_live() {
+        let (mut win, mut mac) = test_geoms();
+        win.displays[0].bounds = Rect::new(0., 0., 2560., 1600.);
+        mac.displays[0].bounds = Rect::new(0., 0., 1440., 900.);
+        let mut r = HostRouter::new(
+            RouterConfig {
+                mac_edge: EdgeSide::Left,
+                edge_resistance_px: 0.0,
+                edge_offset: 0.25,
+                ..Default::default()
+            },
+            win,
+        );
+        r.on_peer_connected(mac);
+
+        // Crossing at Windows y = 50% (799.5) with Mac shifted down by +25% enters Mac at y = 25%.
+        r.on_local_event(&CapturedEvent {
+            cursor: Some(Point::new(0., 799.5)),
+            event: InputEvent::PointerDelta { dx: -10., dy: 0. },
+        });
+        assert!(r.is_remote());
+        assert!((r.remote_cursor().y - 0.25 * 899.).abs() < 1e-3);
+        r.drain_outputs();
+
+        // Returning horizontally lands right back at Windows y = 50% (799.5).
+        r.on_local_event(&CapturedEvent {
+            cursor: None,
+            event: InputEvent::PointerDelta { dx: 100., dy: 0. },
+        });
+        assert!(!r.is_remote());
+        let outs = r.drain_outputs();
+        assert!(outs.iter().any(|o| matches!(
+            o,
+            RouterOutput::SetCaptureMode {
+                mode: CaptureMode::Local,
+                warp_to: Some(p),
+            } if p.x == 0. && (p.y - 799.5).abs() < 1e-3
+        )));
+
+        // Live config update moves Mac to Right edge with centered offset.
+        r.update_config(RouterConfig {
+            mac_edge: EdgeSide::Right,
+            edge_offset: 0.0,
+            ..Default::default()
+        });
+        assert_eq!(r.config().mac_edge, EdgeSide::Right);
+        assert_eq!(r.config().edge_offset, 0.0);
     }
 }

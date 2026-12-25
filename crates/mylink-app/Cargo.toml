@@ -1,0 +1,31 @@
+[package]
+name = "mylink-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "mylink-app"
+path = "src/main.rs"
+
+[dependencies]
+mylink-core.workspace = true
+mylink-protocol.workspace = true
+mylink-net.workspace = true
+mylink-input.workspace = true
+mylink-cli = { path = "../mylink-cli" }
+
+anyhow.workspace = true
+serde.workspace = true
+serde_json = "1"
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+eframe = { version = "0.31.1", default-features = false, features = ["glow", "default_fonts"] }
+tray-icon = "0.20.1"
+
+[target.'cfg(windows)'.dependencies]
+mylink-router.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+rand.workspace = true

@@ -1,6 +1,6 @@
 //! Single-consumer FIFO. Merge only compatible, adjacent motion or wheel events.
 use mylink_protocol::WireMessage::{self, *};
-use std::{collections::VecDeque, sync::Mutex};
+use std::{collections::VecDeque, sync::Mutex, time::Duration};
 use tokio::{
     sync::Notify,
     time::{sleep_until, Instant},
@@ -14,37 +14,88 @@ pub(crate) fn same_scroll_direction(a: (f64, f64), b: (f64, f64)) -> bool {
 }
 
 #[derive(Default)]
+struct State {
+    items: VecDeque<WireMessage>,
+    last_move_bucket: Option<Instant>,
+}
+
 pub struct InputQueue {
-    items: Mutex<VecDeque<WireMessage>>,
+    state: Mutex<State>,
     ready: Notify,
+    /// Optional sub-batch bucketing window for PointerMove waypoints.
+    /// `None` coalesces all adjacent moves into one; `Some(Duration::ZERO)` keeps
+    /// up to `max_trailing_moves` distinct received waypoints before coalescing.
+    move_bucket: Option<Duration>,
+    max_trailing_moves: usize,
+}
+
+impl Default for InputQueue {
+    fn default() -> Self {
+        Self {
+            state: Mutex::new(State::default()),
+            ready: Notify::new(),
+            move_bucket: None,
+            max_trailing_moves: 1,
+        }
+    }
 }
 
 impl InputQueue {
+    pub fn with_move_bucket(bucket: Duration, max_trailing_moves: usize) -> Self {
+        Self {
+            state: Mutex::new(State::default()),
+            ready: Notify::new(),
+            move_bucket: Some(bucket),
+            max_trailing_moves: max_trailing_moves.max(1),
+        }
+    }
+
     pub fn push(&self, msg: WireMessage) -> anyhow::Result<()> {
-        let mut q = self.items.lock().unwrap();
-        if let (
-            Some(PointerMove {
-                epoch,
-                x,
-                y,
-                dx,
-                dy,
-            }),
-            PointerMove {
-                epoch: e,
-                x: nx,
-                y: ny,
-                dx: mx,
-                dy: my,
-            },
-        ) = (q.back_mut(), &msg)
+        let mut st = self.state.lock().unwrap();
+        let now = self.move_bucket.map(|_| Instant::now());
+        let split_move = if let (Some(bucket), PointerMove { epoch: e, .. }) =
+            (self.move_bucket, &msg)
         {
-            if epoch == e {
-                *x = *nx;
-                *y = *ny;
-                *dx += mx;
-                *dy += my;
-                return Ok(());
+            let trailing = st
+                .items
+                .iter()
+                .rev()
+                .take_while(|m| matches!(m, PointerMove { epoch, .. } if epoch == e))
+                .count();
+            let due = bucket.is_zero()
+                || st
+                    .last_move_bucket
+                    .is_none_or(|t| now.unwrap().saturating_duration_since(t) >= bucket);
+            trailing > 0 && trailing < self.max_trailing_moves && st.items.len() < LIMIT / 2 && due
+        } else {
+            false
+        };
+
+        if !split_move {
+            if let (
+                Some(PointerMove {
+                    epoch,
+                    x,
+                    y,
+                    dx,
+                    dy,
+                }),
+                PointerMove {
+                    epoch: e,
+                    x: nx,
+                    y: ny,
+                    dx: mx,
+                    dy: my,
+                },
+            ) = (st.items.back_mut(), &msg)
+            {
+                if epoch == e {
+                    *x = *nx;
+                    *y = *ny;
+                    *dx += mx;
+                    *dy += my;
+                    return Ok(());
+                }
             }
         }
         if let (
@@ -54,7 +105,7 @@ impl InputQueue {
                 dx: x,
                 dy: y,
             },
-        ) = (q.back_mut(), &msg)
+        ) = (st.items.back_mut(), &msg)
         {
             // Never cancel reversals or combine horizontal with vertical input.
             if epoch == e && same_scroll_direction((*dx, *dy), (*x, *y)) {
@@ -63,10 +114,13 @@ impl InputQueue {
                 return Ok(());
             }
         }
-        anyhow::ensure!(q.len() < LIMIT, "input queue saturated");
-        q.push_back(msg);
+        anyhow::ensure!(st.items.len() < LIMIT, "input queue saturated");
+        if matches!(msg, PointerMove { .. }) {
+            st.last_move_bucket = now;
+        }
+        st.items.push_back(msg);
         // Also wake a paced consumer when a click/key follows a move.
-        if q.len() <= 2 {
+        if st.items.len() <= 2 {
             self.ready.notify_one();
         }
         Ok(())
@@ -74,14 +128,29 @@ impl InputQueue {
 
     #[cfg(any(windows, test))]
     pub fn drain_into(&self, batch: &mut Vec<WireMessage>) {
-        batch.extend(self.items.lock().unwrap().drain(..));
+        let mut st = self.state.lock().unwrap();
+        batch.extend(st.items.drain(..));
+        st.last_move_bucket = None;
+    }
+
+    /// Pops any immediately-available consecutive `PointerMove` waypoints for the same epoch.
+    #[cfg(any(target_os = "macos", test))]
+    pub fn drain_adjacent_moves(&self, target_epoch: u64, out: &mut Vec<WireMessage>) {
+        let mut st = self.state.lock().unwrap();
+        while matches!(
+            st.items.front(),
+            Some(PointerMove { epoch, .. }) if *epoch == target_epoch
+        ) {
+            out.push(st.items.pop_front().unwrap());
+        }
     }
 
     pub fn reset(&self, release: bool) {
-        let mut q = self.items.lock().unwrap();
-        q.clear();
+        let mut st = self.state.lock().unwrap();
+        st.items.clear();
+        st.last_move_bucket = None;
         if release {
-            q.push_back(FocusLeave { epoch: 0 });
+            st.items.push_back(FocusLeave { epoch: 0 });
             self.ready.notify_one();
         }
     }
@@ -99,8 +168,8 @@ impl InputQueue {
     ) -> WireMessage {
         loop {
             let wait_until = {
-                let mut q = self.items.lock().unwrap();
-                let delay = match q.front() {
+                let mut st = self.state.lock().unwrap();
+                let delay = match st.items.front() {
                     Some(PointerMove { .. }) => move_due,
                     Some(Key {
                         pressed: false,
@@ -109,9 +178,12 @@ impl InputQueue {
                     }) if !code.is_modifier() => release_due,
                     _ => None,
                 }
-                .filter(|t| q.len() == 1 && *t > Instant::now());
+                .filter(|t| st.items.len() == 1 && *t > Instant::now());
                 if delay.is_none() {
-                    if let Some(msg) = q.pop_front() {
+                    if let Some(msg) = st.items.pop_front() {
+                        if st.items.is_empty() {
+                            st.last_move_bucket = None;
+                        }
                         return msg;
                     }
                 }
@@ -165,6 +237,30 @@ mod tests {
         );
         assert_eq!(q.next(None).await, click);
         assert_eq!(q.next(None).await, movement(10.));
+    }
+
+    #[tokio::test]
+    async fn bucketed_queue_preserves_bounded_waypoints_and_drains_adjacent() {
+        let q = InputQueue::with_move_bucket(Duration::ZERO, 4);
+        for i in 1..=10 {
+            q.push(movement(i as f64)).unwrap();
+        }
+        let first = q.next(None).await;
+        let mut rest = Vec::new();
+        q.drain_adjacent_moves(1, &mut rest);
+        // 4 total waypoints kept; the remaining 6 merged into the 4th waypoint.
+        assert_eq!(rest.len(), 3);
+        assert_eq!(first, movement(1.));
+        assert_eq!(
+            rest[2],
+            PointerMove {
+                epoch: 1,
+                x: 10.,
+                y: 0.,
+                dx: 7.,
+                dy: 0.
+            }
+        );
     }
 
     #[tokio::test]

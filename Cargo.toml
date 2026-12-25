@@ -7,6 +7,7 @@ members = [
     "crates/mylink-net",
     "crates/mylink-input",
     "crates/mylink-cli",
+    "crates/mylink-app",
 ]
 
 [workspace.package]

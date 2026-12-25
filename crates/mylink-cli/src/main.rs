@@ -1,10 +1,8 @@
 //! MyLink CLI — Ultra-low-latency Windows (Controller) -> macOS (Receiver) software KVM.
 
-#[cfg(any(target_os = "macos", test))]
-mod motion;
-mod queue;
-mod session;
-use queue::InputQueue;
+#[cfg(target_os = "macos")]
+use mylink_cli::motion;
+use mylink_cli::{session, InputQueue};
 use std::net::SocketAddr;
 use std::time::Duration;
 
@@ -56,6 +54,10 @@ enum Command {
         #[arg(long, default_value_t = 2.0)]
         edge_resistance: f64,
 
+        /// Normalized alignment shift of macOS along the shared edge (-0.85..=0.85).
+        #[arg(long, default_value_t = 0.0, allow_hyphen_values = true)]
+        edge_offset: f64,
+
         /// Group input and heartbeats into fewer writes on unreliable links (0 disables).
         #[arg(long, default_value_t=0, value_parser=clap::value_parser!(u64).range(0..=100))]
         batch_ms: u64,
@@ -75,8 +77,8 @@ enum Command {
         #[arg(long, default_value_t = false)]
         natural_scroll: bool,
 
-        /// Local smoothing span in 16 ms steps (default: auto, 0: off).
-        #[arg(long, value_parser=clap::value_parser!(u64).range(0..=80))]
+        /// Local smoothing span in ms (default: auto, 0: off).
+        #[arg(long, value_parser=clap::value_parser!(u64).range(0..=120))]
         smooth_ms: Option<u64>,
     },
 }
@@ -143,6 +145,7 @@ async fn main() -> Result<()> {
             speed,
             scroll_speed,
             edge_resistance,
+            edge_offset,
             batch_ms,
         } => {
             #[cfg(windows)]
@@ -156,6 +159,7 @@ async fn main() -> Result<()> {
                         pointer_speed: speed,
                         scroll_speed,
                         edge_resistance_px: edge_resistance,
+                        edge_offset: edge_offset.clamp(-0.85, 0.85),
                     },
                     Duration::from_millis(batch_ms),
                 )
@@ -171,6 +175,7 @@ async fn main() -> Result<()> {
                     speed,
                     scroll_speed,
                     edge_resistance,
+                    edge_offset,
                     batch_ms,
                 );
                 anyhow::bail!("`mylink host` is only supported on Windows in this MVP.");
@@ -262,6 +267,7 @@ async fn run_windows_host(
         pointer_speed: speed,
         scroll_speed,
         edge_resistance_px: edge_resistance,
+        edge_offset: _,
     } = config;
     info!("Input batch interval: {} ms", batch.as_millis());
     anyhow::ensure!(
@@ -283,7 +289,11 @@ async fn run_windows_host(
 
     let router = Arc::new(Mutex::new(HostRouter::new(config, win_geom)));
 
-    let queue = Arc::new(InputQueue::default());
+    let queue = Arc::new(if batch >= Duration::from_millis(32) {
+        InputQueue::with_move_bucket(Duration::from_millis(16), 6)
+    } else {
+        InputQueue::default()
+    });
     let producer = queue.clone();
     let capture_slot: Arc<OnceLock<std::sync::Weak<WinHostCapture>>> = Arc::new(OnceLock::new());
 
@@ -450,13 +460,14 @@ async fn run_macos_receiver(
     let cert_sha256 = listener.cert_sha256();
 
     let (ready, initialized) = tokio::sync::oneshot::channel();
-    let inbox = Arc::new(InputQueue::default());
+    let inbox = Arc::new(InputQueue::with_move_bucket(Duration::ZERO, 12));
     let inbox_worker = inbox.clone();
     let runtime = tokio::runtime::Handle::current();
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
     let worker = std::thread::Builder::new()
         .name("mylink-mac-inject".into())
         .spawn(move || {
+            mylink_input::macos::elevate_thread_qos();
             let mut injector = match MacInjector::new(natural_scroll) {
                 Ok(injector) => injector,
                 Err(e) => {
@@ -484,7 +495,7 @@ async fn run_macos_receiver(
     initialized.await??;
     info!(
         "Pointer smoothing: {}",
-        smooth_ms.map_or_else(|| "auto".to_string(), |ms| format!("{} ms", ms / 16 * 16))
+        smooth_ms.map_or_else(|| "auto".to_string(), |ms| format!("{ms} ms"))
     );
     info!("=========================================================");
     info!("MyLink macOS Receiver listening on TCP port {port} (TLS 1.3)");

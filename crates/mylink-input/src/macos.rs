@@ -89,6 +89,10 @@ const K_VK_SPACE: u16 = 0x31;
 const K_VK_LEFT_CONTROL: u16 = 0x3B;
 const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
 const RTLD_DEFAULT: *mut c_void = -2isize as *mut c_void;
+const QOS_CLASS_USER_INTERACTIVE: u32 = 0x21;
+/// Minimum spacing between synthetic Control/Space edges so macOS WindowServer
+/// reliably commits the input-source switch instead of only flashing the HUD.
+const INPUT_SWITCH_STEP_DELAY: Duration = Duration::from_millis(18);
 
 const MYLINK_USER_DATA: i64 = 0x4D59_4C4B;
 
@@ -148,6 +152,18 @@ extern "C" {
 
 extern "C" {
     fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+    fn pthread_set_qos_class_self_np(qos_class: u32, relative_priority: c_int) -> c_int;
+}
+
+/// Elevates the current macOS thread to `QOS_CLASS_USER_INTERACTIVE` so cursor
+/// interpolation timers avoid background timer coalescing and E-core throttling.
+pub fn elevate_thread_qos() {
+    let rc = unsafe { pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0) };
+    if rc != 0 {
+        warn!("pthread_set_qos_class_self_np(USER_INTERACTIVE) failed ({rc})");
+    } else {
+        debug!("Elevated macOS injection thread to QOS_CLASS_USER_INTERACTIVE");
+    }
 }
 
 #[link(name = "ApplicationServices", kind = "framework")]
@@ -207,6 +223,7 @@ pub struct MacInjector {
     held_keys: HashSet<KeyCode>,
     held_buttons: HashSet<MouseButton>,
     caps_switch_held: bool,
+    caps_space_down_at: Option<Instant>,
     last_click: Option<(MouseButton, Point, Instant, i64)>,
     scroll_acc_x: f64,
     scroll_acc_y: f64,
@@ -239,6 +256,7 @@ impl MacInjector {
             held_keys: HashSet::new(),
             held_buttons: HashSet::new(),
             caps_switch_held: false,
+            caps_space_down_at: None,
             last_click: None,
             scroll_acc_x: 0.0,
             scroll_acc_y: 0.0,
@@ -420,7 +438,8 @@ impl MacInjector {
         }
 
         // Map Caps Lock to macOS's native input-source switch shortcut (Control + Space)
-        // so macOS displays its built-in input-source switcher indicator.
+        // with explicit inter-event spacing so macOS both shows its native indicator
+        // and reliably commits the input-source switch (even when batched together).
         if code == KeyCode::CAPS_LOCK {
             if pressed {
                 if repeat {
@@ -430,12 +449,20 @@ impl MacInjector {
                 self.caps_switch_held = true;
                 if !ctrl_held {
                     self.post_key_event(K_VK_LEFT_CONTROL, true, true, false);
+                    std::thread::sleep(INPUT_SWITCH_STEP_DELAY);
                 }
                 self.post_key_event(K_VK_SPACE, true, false, false);
+                self.caps_space_down_at = Some(Instant::now());
             } else if self.caps_switch_held {
+                if let Some(down_at) = self.caps_space_down_at.take() {
+                    if let Some(rem) = INPUT_SWITCH_STEP_DELAY.checked_sub(down_at.elapsed()) {
+                        std::thread::sleep(rem);
+                    }
+                }
                 self.post_key_event(K_VK_SPACE, false, false, false);
                 self.caps_switch_held = false;
                 if !self.held_keys.contains(&KeyCode::LEFT_CTRL) {
+                    std::thread::sleep(INPUT_SWITCH_STEP_DELAY);
                     self.post_key_event(K_VK_LEFT_CONTROL, false, true, false);
                 }
             }
@@ -475,9 +502,21 @@ impl MacInjector {
     /// Releases every key and mouse button currently held remotely (anti-stuck-keys).
     pub fn release_all(&mut self) {
         self.last_click = None;
+        self.caps_space_down_at = None;
         let keys: Vec<KeyCode> = self.held_keys.iter().copied().collect();
         for k in keys {
-            self.key(k, false);
+            if k == KeyCode::CAPS_LOCK {
+                self.held_keys.remove(&KeyCode::CAPS_LOCK);
+                if self.caps_switch_held {
+                    self.post_key_event(K_VK_SPACE, false, false, false);
+                    self.caps_switch_held = false;
+                    if !self.held_keys.contains(&KeyCode::LEFT_CTRL) {
+                        self.post_key_event(K_VK_LEFT_CONTROL, false, true, false);
+                    }
+                }
+            } else {
+                self.key(k, false);
+            }
         }
         self.held_keys.clear();
         self.caps_switch_held = false;
