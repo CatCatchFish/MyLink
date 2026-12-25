@@ -24,6 +24,7 @@ pub struct Motion {
     cursor: Point,
     direction: Point,
     last_packet: Option<Instant>,
+    entry_until: Option<Instant>,
     fixed_ms: Option<u64>,
     pending: Option<Segment>,
 }
@@ -34,6 +35,7 @@ impl Motion {
             cursor: Point::default(),
             direction: Point::default(),
             last_packet: None,
+            entry_until: None,
             fixed_ms,
             pending: None,
         }
@@ -88,9 +90,23 @@ impl Motion {
                 self.cursor = Point::new(x, y);
                 self.direction = Point::default();
                 self.last_packet = Some(now);
+                // Enter and the first coalesced move often arrive in one TLS
+                // write. Give the actual edge one display frame before moving.
+                self.entry_until = Some(now + FRAME);
                 emit(msg);
             }
-            FocusLeave { .. } => {
+            FocusLeave { epoch } => {
+                // Synthetic epoch 0 is a hard reset: never replay stale motion.
+                if epoch != 0 {
+                    if let Some(s) = self
+                        .pending
+                        .as_ref()
+                        .filter(|s| matches!(s.action, Action::Move(_)))
+                    {
+                        self.advance(s.steps, &mut emit);
+                    }
+                }
+                self.entry_until = None;
                 self.pending = None;
                 self.last_packet = None;
                 emit(msg);
@@ -127,7 +143,7 @@ impl Motion {
                     action: Action::Move(Point::new(x, y)),
                     first_fraction: if restart { 0.55 } else { 0.32 },
                     remaining: Point::new(dx, dy),
-                    next: now,
+                    next: self.entry_until.unwrap_or(now).max(now),
                     steps,
                 });
                 self.tick(now, emit);
@@ -389,5 +405,29 @@ mod tests {
             ]
         );
         assert!(m.deadline().is_none());
+    }
+
+    #[test]
+    fn batched_entry_is_visible_before_motion_and_normal_leave_finishes_at_edge() {
+        let mut motion = Motion::new(Some(64));
+        let t = Instant::now();
+        let mut events = Vec::new();
+        let start = FocusEnter {
+            epoch: 1,
+            x: 1439.,
+            y: 0.,
+        };
+        motion.input(start.clone(), t, |e| events.push(e));
+        motion.input(movement(800., -639.), t, |e| events.push(e));
+        assert_eq!(events, vec![start]);
+        motion.tick(t + FRAME, |e| events.push(e));
+        assert!(motion.cursor.x < 1439.);
+        motion.input(movement(1439., 639.), t + FRAME * 2, |e| events.push(e));
+        motion.input(FocusLeave { epoch: 2 }, t + FRAME * 2, |e| events.push(e));
+        assert!(matches!(
+            events[events.len() - 2],
+            PointerMove { x: 1439., .. }
+        ));
+        assert_eq!(motion.deadline(), None);
     }
 }

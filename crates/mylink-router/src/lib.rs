@@ -8,7 +8,7 @@ use std::collections::{HashMap, HashSet};
 
 use mylink_core::{
     CaptureMode, CapturedEvent, DesktopGeometry, Disposition, EdgeSide, InputEvent, KeyCode,
-    KeyMapPreset, MouseButton, Point,
+    KeyMapPreset, MouseButton, Point, Rect,
 };
 use mylink_protocol::WireMessage;
 
@@ -145,7 +145,7 @@ impl HostRouter {
         }
     }
 
-    /// Called when the QUIC link drops or heartbeat times out.
+    /// Called when the receiver link drops or heartbeat times out.
     /// Immediately reclaims local Windows control and clears remote state.
     pub fn on_peer_disconnected(&mut self) {
         self.connected = false;
@@ -163,7 +163,7 @@ impl HostRouter {
             return;
         }
         if self.remote_focus {
-            let return_pos = self.map_mac_to_win_return(self.remote_cursor, 0.0);
+            let return_pos = self.map_mac_to_win_return(self.remote_cursor);
             self.leave_remote(return_pos);
         } else if let Some(ref mac) = self.mac_geom {
             let entry = mac.primary_bounds().center();
@@ -362,8 +362,13 @@ impl HostRouter {
             if outward > 0.0 {
                 self.edge_push_acc += outward;
                 if self.edge_push_acc >= self.cfg.edge_resistance_px {
-                    let overshoot = (self.edge_push_acc - self.cfg.edge_resistance_px).min(24.0);
-                    let entry = self.map_win_to_mac_entry(pos, overshoot);
+                    let crossing = edge_intersection(u, self.cfg.mac_edge, pos, proposed);
+                    let entry = opposite_edge(
+                        u,
+                        self.mac_geom.as_ref().unwrap(),
+                        self.cfg.mac_edge,
+                        crossing,
+                    );
                     self.enter_remote(entry);
                     return Disposition::Swallow;
                 }
@@ -426,8 +431,20 @@ impl HostRouter {
                 self.edge_push_acc += overshoot;
                 let threshold = self.cfg.edge_resistance_px * scale.max(0.5);
                 if self.edge_push_acc >= threshold {
-                    let carry_win = ((self.edge_push_acc - threshold) / scale.max(0.25)).min(24.0);
-                    let return_pos = self.map_mac_to_win_return(self.remote_cursor, carry_win);
+                    let crossing =
+                        edge_intersection(mac_union, return_edge, self.remote_cursor, raw_next);
+                    // The last sampled point may still be well inside the Mac.
+                    // Finish the move at the seam before releasing focus.
+                    self.outputs
+                        .push(RouterOutput::Send(WireMessage::PointerMove {
+                            epoch: self.epoch,
+                            x: crossing.x,
+                            y: crossing.y,
+                            dx: crossing.x - self.remote_cursor.x,
+                            dy: crossing.y - self.remote_cursor.y,
+                        }));
+                    self.remote_cursor = crossing;
+                    let return_pos = self.map_mac_to_win_return(crossing);
                     self.leave_remote(return_pos);
                     return Disposition::Swallow;
                 }
@@ -529,64 +546,17 @@ impl HostRouter {
         (mac_h / win_h) * self.cfg.pointer_speed
     }
 
-    fn map_win_to_mac_entry(&self, win_pos: Point, overshoot_win: f64) -> Point {
-        let Some(ref mac) = self.mac_geom else {
-            return Point::default();
-        };
-        let scale = self.effective_pointer_scale(mac);
-        let carry = (overshoot_win * scale).clamp(0.0, 24.0);
-        let wu = self.win_geom.union_bounds();
-        let mu = mac.union_bounds();
-
-        let p = match self.cfg.mac_edge {
-            EdgeSide::Right => {
-                let ratio = ((win_pos.y - wu.top()) / wu.h.max(1.0)).clamp(0.0, 1.0);
-                Point::new(mu.left() + 1.0 + carry, mu.top() + ratio * mu.h)
-            }
-            EdgeSide::Left => {
-                let ratio = ((win_pos.y - wu.top()) / wu.h.max(1.0)).clamp(0.0, 1.0);
-                Point::new(mu.right() - 2.0 - carry, mu.top() + ratio * mu.h)
-            }
-            EdgeSide::Top => {
-                let ratio = ((win_pos.x - wu.left()) / wu.w.max(1.0)).clamp(0.0, 1.0);
-                Point::new(mu.left() + ratio * mu.w, mu.bottom() - 2.0 - carry)
-            }
-            EdgeSide::Bottom => {
-                let ratio = ((win_pos.x - wu.left()) / wu.w.max(1.0)).clamp(0.0, 1.0);
-                Point::new(mu.left() + ratio * mu.w, mu.top() + 1.0 + carry)
-            }
-        };
-        mac.clamp_to_nearest_display(p)
-    }
-
-    fn map_mac_to_win_return(&self, mac_pos: Point, carry_win: f64) -> Point {
-        let wu = self.win_geom.union_bounds();
-        let mu = self
+    fn map_mac_to_win_return(&self, mac_pos: Point) -> Point {
+        let mac = self
             .mac_geom
             .as_ref()
-            .map(|g| g.union_bounds())
-            .unwrap_or(wu);
-        let inset = 3.0 + carry_win.clamp(0.0, 24.0);
-
-        let p = match self.cfg.mac_edge {
-            EdgeSide::Right => {
-                let ratio = ((mac_pos.y - mu.top()) / mu.h.max(1.0)).clamp(0.0, 1.0);
-                Point::new(wu.right() - inset, wu.top() + ratio * wu.h)
-            }
-            EdgeSide::Left => {
-                let ratio = ((mac_pos.y - mu.top()) / mu.h.max(1.0)).clamp(0.0, 1.0);
-                Point::new(wu.left() + inset, wu.top() + ratio * wu.h)
-            }
-            EdgeSide::Top => {
-                let ratio = ((mac_pos.x - mu.left()) / mu.w.max(1.0)).clamp(0.0, 1.0);
-                Point::new(wu.left() + ratio * wu.w, wu.top() + inset)
-            }
-            EdgeSide::Bottom => {
-                let ratio = ((mac_pos.x - mu.left()) / mu.w.max(1.0)).clamp(0.0, 1.0);
-                Point::new(wu.left() + ratio * wu.w, wu.bottom() - inset)
-            }
-        };
-        self.win_geom.clamp_to_nearest_display(p)
+            .expect("remote focus requires a peer");
+        opposite_edge(
+            mac.union_bounds(),
+            &self.win_geom,
+            self.cfg.mac_edge.opposite(),
+            mac_pos,
+        )
     }
 
     fn is_emergency_modifiers_held(&self) -> bool {
@@ -598,6 +568,42 @@ impl HostRouter {
             || self.physical_down.contains(&KeyCode::RIGHT_SHIFT);
         ctrl && alt && shift
     }
+}
+
+// Intersect the actual travel segment with the last addressable pixel.
+// Do not carry velocity past the seam: the next hardware sample drives motion.
+fn edge_intersection(r: Rect, side: EdgeSide, from: Point, to: Point) -> Point {
+    let (start, end, edge) = match side {
+        EdgeSide::Left => (from.x, to.x, r.left()),
+        EdgeSide::Right => (from.x, to.x, r.right() - 1.),
+        EdgeSide::Top => (from.y, to.y, r.top()),
+        EdgeSide::Bottom => (from.y, to.y, r.bottom() - 1.),
+    };
+    let t = if start == end {
+        0.
+    } else {
+        ((edge - start) / (end - start)).clamp(0., 1.)
+    };
+    r.clamp(match side {
+        EdgeSide::Left | EdgeSide::Right => Point::new(edge, from.y + t * (to.y - from.y)),
+        _ => Point::new(from.x + t * (to.x - from.x), edge),
+    })
+}
+
+fn opposite_edge(source: Rect, dest: &DesktopGeometry, side: EdgeSide, crossing: Point) -> Point {
+    let d = dest.union_bounds();
+    let map = |v: f64, a: f64, len: f64, b: f64, size: f64| {
+        b + ((v - a) / (len - 1.).max(1.)).clamp(0., 1.) * (size - 1.).max(0.)
+    };
+    let x = map(crossing.x, source.left(), source.w, d.left(), d.w);
+    let y = map(crossing.y, source.top(), source.h, d.top(), d.h);
+    let entry = match side {
+        EdgeSide::Left => Point::new(d.right() - 1., y),
+        EdgeSide::Right => Point::new(d.left(), y),
+        EdgeSide::Top => Point::new(x, d.bottom() - 1.),
+        EdgeSide::Bottom => Point::new(x, d.top()),
+    };
+    dest.clamp_to_nearest_display(entry)
 }
 
 /// Maps a Windows physical HID key to the target macOS HID key according to user preset.
@@ -932,6 +938,68 @@ mod tests {
                 })));
             assert_eq!(r.on_local_event(&button(false)), Disposition::Swallow);
             assert!(r.drain_outputs().is_empty());
+        }
+    }
+
+    #[test]
+    fn left_mac_swipe_tracks_diagonal_intersection_in_both_directions() {
+        let (mut win, mut mac) = test_geoms();
+        win.displays[0].bounds = Rect::new(0., 0., 2560., 1600.);
+        mac.displays[0].bounds = Rect::new(0., 0., 1440., 900.);
+        let mut r = HostRouter::new(
+            RouterConfig {
+                mac_edge: EdgeSide::Left,
+                ..Default::default()
+            },
+            win,
+        );
+        r.on_peer_connected(mac);
+        r.on_local_event(&CapturedEvent {
+            cursor: Some(Point::new(20., 700.)),
+            event: InputEvent::PointerDelta {
+                dx: -200.,
+                dy: 100.,
+            },
+        });
+        assert_eq!(r.remote_cursor().x, 1439.);
+        assert!((r.remote_cursor().y - 710. * 899. / 1599.).abs() < 1e-6);
+        r.drain_outputs();
+        r.on_local_event(&CapturedEvent {
+            cursor: None,
+            event: InputEvent::PointerDelta { dx: -100., dy: 0. },
+        });
+        r.drain_outputs();
+        r.on_local_event(&CapturedEvent {
+            cursor: None,
+            event: InputEvent::PointerDelta { dx: 500., dy: 0. },
+        });
+        let out = r.drain_outputs();
+        assert!(matches!(
+            out[0],
+            RouterOutput::Send(WireMessage::PointerMove { x: 1439., .. })
+        ));
+        assert!(matches!(
+            out[1],
+            RouterOutput::Send(WireMessage::FocusLeave { .. })
+        ));
+        assert!(out.iter().any(|e| matches!(e,RouterOutput::SetCaptureMode{mode:CaptureMode::Local,warp_to:Some(p)} if p.x==0. && (p.y-710.).abs()<1e-6)));
+    }
+
+    #[test]
+    fn edge_mapping_preserves_corners_and_negative_origins() {
+        let (win, mut mac) = test_geoms();
+        mac.displays[0].bounds = Rect::new(-1440., -900., 1440., 900.);
+        let r = win.union_bounds();
+        for (side, expected) in [
+            (EdgeSide::Left, Point::new(-1., -1.)),
+            (EdgeSide::Right, Point::new(-1440., -1.)),
+            (EdgeSide::Top, Point::new(-1., -1.)),
+            (EdgeSide::Bottom, Point::new(-1., -900.)),
+        ] {
+            assert_eq!(
+                opposite_edge(r, &mac, side, Point::new(r.right() - 1., r.bottom() - 1.)),
+                expected
+            );
         }
     }
 }

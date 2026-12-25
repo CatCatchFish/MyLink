@@ -95,6 +95,7 @@ extern "C" {
         active_displays: *mut CGDirectDisplayID,
         display_count: *mut u32,
     ) -> i32;
+    fn CGWarpMouseCursorPosition(point: CGPoint) -> i32;
     fn CGDisplayBounds(display: CGDirectDisplayID) -> CGRect;
     fn CGDisplayIsMain(display: CGDirectDisplayID) -> i32;
     fn CGDisplayPixelsWide(display: CGDirectDisplayID) -> usize;
@@ -233,6 +234,11 @@ impl MacInjector {
         self.delta_acc_y = 0.0;
         self.scroll_acc_x = 0.0;
         self.scroll_acc_y = 0.0;
+        // Position the system cursor before posting the first mouse event.
+        let status = unsafe { CGWarpMouseCursorPosition(quartz_point(x, y)) };
+        if status != 0 {
+            warn!("Cursor entry warp failed ({status}), using mouse event");
+        }
         self.move_pointer(x, y, 0.0, 0.0);
     }
 

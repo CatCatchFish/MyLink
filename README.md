@@ -89,3 +89,10 @@ cargo build --locked --release --bin mylink
 - `--smooth-ms 32` 会缩短跟手延迟，`--smooth-ms 0` 关闭平滑。固定时长可设为 0 到 80 毫秒，向下取整到 16 毫秒的倍数。
 - 如果要让已运行的 Windows 主控自动重连，Mac 重启时用 `--pin` 指定两端先前使用的同一配对码。省略该选项会生成新码，需要在 Windows 主控端更新。
 - 用 `cargo test --locked -p mylink-cli --bin mylink smooth_over_batched_tls -- --ignored --nocapture` 可检查本机 TLS 回环下的输出频率和累计位移，无需注入系统事件。
+
+### 左侧穿屏与输入法提示
+
+- Mac 在左侧时，Windows 主控使用 `--edge left --batch-ms 80`。穿出 Windows 左边缘后从 Mac 最右侧进入，反向从 Windows 最左侧进入。纵向位置按两块屏幕各自的可用高度等比例换算。快速斜移时取轨迹和屏幕边缘的交点，不把越界距离带到另一块屏幕。
+- Mac 接收端在正常返回 Windows 前将指针移到出口，断线时丢弃尚未执行的移动。进入 Mac 后先显示边缘位置，下一帧再执行同一批收到的移动。
+- 在远程控制期间松开 Caps Lock，Mac 会读取当前输入源，在屏幕下方显示约 0.9 秒。提示由短时运行的本地窗口显示，不改变系统切换设置。显示的是系统输入源名称，部分第三方输入法内部的中英文模式可能共用同一名称。
+- 可在 Mac 终端单独执行 `./target/release/mylink input-indicator` 查看提示效果，不需要断开已运行的接收端。

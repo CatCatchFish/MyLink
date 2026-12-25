@@ -1,5 +1,7 @@
 //! MyLink CLI — Ultra-low-latency Windows (Controller) -> macOS (Receiver) software KVM.
 
+#[cfg(target_os = "macos")]
+mod indicator;
 #[cfg(any(target_os = "macos", test))]
 mod motion;
 mod queue;
@@ -117,8 +119,19 @@ impl From<KeymapArg> for KeyMapPreset {
     }
 }
 
+fn main() -> Result<()> {
+    #[cfg(target_os = "macos")]
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == "input-indicator")
+    {
+        return indicator::show();
+    }
+    run()
+}
+
 #[tokio::main(worker_threads = 2)]
-async fn main() -> Result<()> {
+async fn run() -> Result<()> {
     let cli = Cli::parse();
     let secret = match &cli.command {
         Command::Host { pin, .. } => Some(pin),
@@ -449,6 +462,7 @@ async fn run_macos_receiver(
     let acceptor = listener.acceptor();
     let cert_sha256 = listener.cert_sha256();
 
+    let indicator = indicator::start();
     let (ready, initialized) = tokio::sync::oneshot::channel();
     let inbox = Arc::new(InputQueue::default());
     let inbox_worker = inbox.clone();
@@ -476,7 +490,12 @@ async fn run_macos_receiver(
                     button, pressed, ..
                 } => injector.button(button, pressed),
                 WireMessage::Scroll { dx, dy, .. } => injector.scroll(dx, dy),
-                WireMessage::Key { code, pressed, .. } => injector.key(code, pressed),
+                WireMessage::Key { code, pressed, .. } => {
+                    injector.key(code, pressed);
+                    if code == mylink_core::KeyCode::CAPS_LOCK && !pressed {
+                        let _ = indicator.try_send(());
+                    }
+                }
                 _ => {}
             }));
             // Dropping the injector releases any remaining keys and buttons.

@@ -33,7 +33,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos,
-    GetMessageW, GetSystemMetrics, PostThreadMessageW, RegisterClassExW, SetCursor,
+    GetMessageW, GetSystemMetrics, PostThreadMessageW, RegisterClassExW, SetCursor, SetCursorPos,
     SetLayeredWindowAttributes, SetWindowPos, SetWindowsHookExW, ShowWindow, TranslateMessage,
     UnhookWindowsHookEx, HCURSOR, HHOOK, HWND_TOPMOST, KBDLLHOOKSTRUCT, LLKHF_EXTENDED, LWA_ALPHA,
     MA_NOACTIVATE, MSG, MSLLHOOKSTRUCT, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
@@ -419,12 +419,12 @@ fn warp_cursor_tagged(x: i32, y: i32) {
     let vw = unsafe { GetSystemMetrics(SM_CXVIRTUALSCREEN) }.max(2);
     let vh = unsafe { GetSystemMetrics(SM_CYVIRTUALSCREEN) }.max(2);
 
-    let nx = (((x - vx) as f64 * 65535.0) / (vw - 1) as f64)
-        .clamp(0.0, 65535.0)
-        .round() as i32;
-    let ny = (((y - vy) as f64 * 65535.0) / (vh - 1) as f64)
-        .clamp(0.0, 65535.0)
-        .round() as i32;
+    // Aim at the middle of the target pixel in the normalized desktop.
+    let normalize = |value: i32, origin: i32, size: i32| {
+        (((value - origin) as f64 + 0.5) * 65536. / size as f64).clamp(0., 65535.) as i32
+    };
+    let nx = normalize(x, vx, vw);
+    let ny = normalize(y, vy, vh);
 
     let input = INPUT {
         r#type: INPUT_MOUSE,
@@ -440,7 +440,10 @@ fn warp_cursor_tagged(x: i32, y: i32) {
         },
     };
     unsafe {
-        let _ = SendInput(&[input], std::mem::size_of::<INPUT>() as i32);
+        if SendInput(&[input], std::mem::size_of::<INPUT>() as i32) != 1 {
+            // Keep the transition fence up during fallback positioning.
+            let _ = SetCursorPos(x, y);
+        }
     }
 }
 
