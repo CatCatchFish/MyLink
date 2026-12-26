@@ -1902,6 +1902,7 @@ dependencies = [
  "anyhow",
  "arboard",
  "clap",
+ "image",
  "mylink-core",
  "mylink-input",
  "mylink-net",

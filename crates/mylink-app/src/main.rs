@@ -44,7 +44,6 @@ enum TrayAction {
 
 struct TrayState {
     tray: TrayIcon,
-    rx: mpsc::Receiver<TrayAction>,
     last_connected: bool,
     primary_item: MenuItem,
     last_primary_label: String,
@@ -57,6 +56,7 @@ impl TrayState {
         #[cfg(windows)] win_hwnd: isize,
         controller: Arc<ServiceController>,
         quitting: Arc<AtomicBool>,
+        tx: mpsc::Sender<TrayAction>,
     ) -> anyhow::Result<Self> {
         let menu = Menu::new();
         let show_item = MenuItem::new("打开主界面", true, None);
@@ -96,7 +96,6 @@ impl TrayState {
         let focus_id: MenuId = focus_item.id().clone();
         let quit_id: MenuId = quit_item.id().clone();
 
-        let (tx, rx) = mpsc::channel();
         let ctx_menu = ctx.clone();
         let tx_menu = tx.clone();
         std::thread::Builder::new()
@@ -188,7 +187,6 @@ impl TrayState {
 
         Ok(Self {
             tray,
-            rx,
             last_connected: false,
             primary_item,
             last_primary_label: primary_label.to_string(),
@@ -272,6 +270,211 @@ fn win32_trigger_quit(hwnd: isize, tray_hwnd: isize) {
     }
 }
 
+#[cfg(windows)]
+mod win_single_instance {
+    use std::ptr::null;
+    use std::sync::mpsc;
+
+    use eframe::egui;
+    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE};
+    use windows_sys::Win32::System::Threading::{
+        CreateEventW, CreateMutexW, OpenEventW, SetEvent, WaitForSingleObject, EVENT_MODIFY_STATE,
+        INFINITE,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{AllowSetForegroundWindow, ASFW_ANY};
+
+    use crate::{wake_window, win32_show_window, TrayAction};
+
+    const MUTEX_NAME: &str = "Local\\MyLinkDesktopAppSingleInstance\0";
+    const EVENT_NAME: &str = "Local\\MyLinkDesktopAppActivateEvent\0";
+
+    fn to_wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().collect()
+    }
+
+    pub struct SingleInstanceGuard {
+        mutex: HANDLE,
+        event: HANDLE,
+    }
+
+    impl SingleInstanceGuard {
+        /// Acquires the Windows single-instance mutex.
+        /// If another instance is already running, signals it to show & focus its window
+        /// and returns `None` so this duplicate process can exit immediately.
+        pub fn acquire() -> Option<Self> {
+            let mutex_w = to_wide(MUTEX_NAME);
+            let event_w = to_wide(EVENT_NAME);
+            unsafe {
+                let mutex = CreateMutexW(null(), 0, mutex_w.as_ptr());
+                if mutex.is_null() {
+                    return None;
+                }
+                if GetLastError() == ERROR_ALREADY_EXISTS {
+                    AllowSetForegroundWindow(ASFW_ANY);
+                    let ev = OpenEventW(EVENT_MODIFY_STATE, 0, event_w.as_ptr());
+                    if !ev.is_null() {
+                        SetEvent(ev);
+                        CloseHandle(ev);
+                    }
+                    CloseHandle(mutex);
+                    return None;
+                }
+                let event = CreateEventW(null(), 0, 0, event_w.as_ptr());
+                Some(Self { mutex, event })
+            }
+        }
+
+        pub fn event_raw(&self) -> isize {
+            self.event as isize
+        }
+    }
+
+    impl Drop for SingleInstanceGuard {
+        fn drop(&mut self) {
+            unsafe {
+                if !self.event.is_null() {
+                    CloseHandle(self.event);
+                }
+                if !self.mutex.is_null() {
+                    CloseHandle(self.mutex);
+                }
+            }
+        }
+    }
+
+    /// Spawns a zero-CPU background listener that restores & focuses this window whenever
+    /// the user launches a second copy of `mylink-app.exe`.
+    pub fn start_listener(
+        event_raw: isize,
+        win_hwnd: isize,
+        ctx: egui::Context,
+        tx: mpsc::Sender<TrayAction>,
+    ) {
+        if event_raw == 0 {
+            return;
+        }
+        let _ = std::thread::Builder::new()
+            .name("mylink-single-instance".into())
+            .spawn(move || {
+                let event = event_raw as HANDLE;
+                loop {
+                    let wait = unsafe { WaitForSingleObject(event, INFINITE) };
+                    if wait != 0 {
+                        break;
+                    }
+                    win32_show_window(win_hwnd);
+                    wake_window(&ctx);
+                    let _ = tx.send(TrayAction::ShowWindow);
+                    ctx.request_repaint();
+                }
+            });
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod macos_dock {
+    use std::ffi::{c_char, c_void};
+    use std::ptr::null_mut;
+    use std::sync::{mpsc, OnceLock};
+
+    use eframe::egui;
+
+    use crate::{wake_window, TrayAction};
+
+    static REOPEN_HOOK: OnceLock<(egui::Context, mpsc::Sender<TrayAction>)> = OnceLock::new();
+
+    #[link(name = "objc")]
+    extern "C" {
+        fn objc_getClass(name: *const c_char) -> *mut c_void;
+        fn object_getClass(obj: *mut c_void) -> *mut c_void;
+        fn sel_registerName(name: *const c_char) -> *mut c_void;
+        fn class_addMethod(
+            cls: *mut c_void,
+            name: *mut c_void,
+            imp: *const c_void,
+            types: *const c_char,
+        ) -> bool;
+        fn objc_msgSend();
+    }
+
+    // Objective-C delegate method:
+    // - (BOOL)applicationShouldHandleReopen:(NSApplication *)sender hasVisibleWindows:(BOOL)flag
+    extern "C" fn handle_reopen(
+        _this: *mut c_void,
+        _cmd: *mut c_void,
+        sender: *mut c_void,
+        _has_visible_windows: i8,
+    ) -> i8 {
+        unsafe {
+            if !sender.is_null() {
+                let activate_sel = sel_registerName(c"activateIgnoringOtherApps:".as_ptr());
+                let send_bool: unsafe extern "C" fn(*mut c_void, *mut c_void, i8) =
+                    std::mem::transmute(objc_msgSend as *const ());
+                send_bool(sender, activate_sel, 1);
+            }
+        }
+        if let Some((ctx, tx)) = REOPEN_HOOK.get() {
+            wake_window(ctx);
+            let _ = tx.send(TrayAction::ShowWindow);
+            ctx.request_repaint();
+        }
+        1
+    }
+
+    /// Registers `applicationShouldHandleReopen:hasVisibleWindows:` on winit's
+    /// `NSApplicationDelegate` so clicking the MyLink Dock icon restores the window
+    /// even when it was hidden to the menu bar.
+    pub fn install(ctx: egui::Context, tx: mpsc::Sender<TrayAction>) {
+        if REOPEN_HOOK.set((ctx, tx)).is_err() {
+            return;
+        }
+        unsafe {
+            let ns_app_cls = objc_getClass(c"NSApplication".as_ptr());
+            if ns_app_cls.is_null() {
+                return;
+            }
+            let send_id: unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void =
+                std::mem::transmute(objc_msgSend as *const ());
+            let send_set: unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void) =
+                std::mem::transmute(objc_msgSend as *const ());
+
+            let shared_sel = sel_registerName(c"sharedApplication".as_ptr());
+            let app = send_id(ns_app_cls, shared_sel);
+            if app.is_null() {
+                return;
+            }
+            let delegate_sel = sel_registerName(c"delegate".as_ptr());
+            let delegate = send_id(app, delegate_sel);
+            if delegate.is_null() {
+                return;
+            }
+            let delegate_cls = object_getClass(delegate);
+            if delegate_cls.is_null() {
+                return;
+            }
+
+            let reopen_sel =
+                sel_registerName(c"applicationShouldHandleReopen:hasVisibleWindows:".as_ptr());
+            #[cfg(target_arch = "aarch64")]
+            let types = c"B@:@B".as_ptr();
+            #[cfg(not(target_arch = "aarch64"))]
+            let types = c"c@:@c".as_ptr();
+
+            let _ = class_addMethod(
+                delegate_cls,
+                reopen_sel,
+                handle_reopen as *const () as *const c_void,
+                types,
+            );
+
+            // Re-assign the delegate so AppKit refreshes its cached selector-response flags.
+            let set_delegate_sel = sel_registerName(c"setDelegate:".as_ptr());
+            send_set(app, set_delegate_sel, null_mut());
+            send_set(app, set_delegate_sel, delegate);
+        }
+    }
+}
+
 struct MyLinkDesktopApp {
     #[cfg(target_os = "macos")]
     awaiting_permission: bool,
@@ -282,6 +485,7 @@ struct MyLinkDesktopApp {
     cfg: AppConfig,
     controller: Arc<ServiceController>,
     tray: Option<TrayState>,
+    action_rx: mpsc::Receiver<TrayAction>,
     brand_icon: egui::TextureHandle,
     page: TopPage,
     show_advanced: bool,
@@ -298,7 +502,10 @@ struct MyLinkDesktopApp {
 }
 
 impl MyLinkDesktopApp {
-    fn new(cc: &eframe::CreationContext<'_>) -> anyhow::Result<Self> {
+    fn new(
+        cc: &eframe::CreationContext<'_>,
+        #[cfg(windows)] activate_event: isize,
+    ) -> anyhow::Result<Self> {
         install_cjk_fonts(&cc.egui_ctx);
 
         let cfg = AppConfig::load();
@@ -330,14 +537,27 @@ impl MyLinkDesktopApp {
                 })
                 .unwrap_or(0)
         };
+        let (action_tx, action_rx) = mpsc::channel();
         let tray = TrayState::create(
             &cc.egui_ctx,
             #[cfg(windows)]
             win_hwnd,
             controller.clone(),
             quitting.clone(),
+            action_tx.clone(),
         )
         .ok();
+
+        #[cfg(windows)]
+        win_single_instance::start_listener(
+            activate_event,
+            win_hwnd,
+            cc.egui_ctx.clone(),
+            action_tx,
+        );
+
+        #[cfg(target_os = "macos")]
+        macos_dock::install(cc.egui_ctx.clone(), action_tx);
 
         let brand_icon = icon::load_brand_texture(&cc.egui_ctx);
         let applied_dark_mode = cfg.dark_mode;
@@ -352,6 +572,7 @@ impl MyLinkDesktopApp {
             cfg,
             controller,
             tray,
+            action_rx,
             brand_icon,
             page: TopPage::Home,
             show_advanced: false,
@@ -437,10 +658,8 @@ impl MyLinkDesktopApp {
 
     fn handle_tray_events(&mut self, ctx: &egui::Context) {
         let mut actions = Vec::new();
-        if let Some(tray) = &self.tray {
-            while let Ok(act) = tray.rx.try_recv() {
-                actions.push(act);
-            }
+        while let Ok(act) = self.action_rx.try_recv() {
+            actions.push(act);
         }
         for act in actions {
             match act {
@@ -978,7 +1197,7 @@ impl MyLinkDesktopApp {
                 ui,
                 theme,
                 "共享剪贴板",
-                Some("在两台电脑间同步复制的文本"),
+                Some("在两台电脑间双向同步复制的文本与截图图片"),
                 |ui| {
                     if ui_mac::oink_switch(ui, theme, &mut self.cfg.clipboard_sync) {
                         self.mark_dirty();
@@ -1290,7 +1509,7 @@ impl MyLinkDesktopApp {
                 ui,
                 theme,
                 "共享剪贴板",
-                Some("在两台电脑间同步复制的文本"),
+                Some("在两台电脑间双向同步复制的文本与截图图片"),
                 |ui| {
                     if ui_mac::oink_switch(ui, theme, &mut self.cfg.clipboard_sync) {
                         self.mark_dirty();
@@ -1620,12 +1839,13 @@ fn system_font_is_shared_across_ui_scales() {
     install_cjk_fonts(&ctx);
     for scale in [1.0, 2.0, 1.5] {
         ctx.set_pixels_per_point(scale);
-        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
             ui.ctx().fonts_mut(|fonts| {
                 let id = egui::FontId::proportional(15.);
                 assert!("连接偏好".chars().all(|ch| fonts.has_glyph(&id, ch)));
             });
         });
+        out.textures_delta.clear();
     }
 }
 
@@ -1688,6 +1908,14 @@ fn init_error_logging() {
 }
 
 fn main() -> eframe::Result<()> {
+    #[cfg(windows)]
+    let _single_instance = match win_single_instance::SingleInstanceGuard::acquire() {
+        Some(guard) => guard,
+        None => return Ok(()),
+    };
+    #[cfg(windows)]
+    let activate_event = _single_instance.event_raw();
+
     init_error_logging();
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
@@ -1714,9 +1942,15 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         "MyLink",
         options,
-        Box::new(|cc| match MyLinkDesktopApp::new(cc) {
-            Ok(app) => Ok(Box::new(app)),
-            Err(e) => Err(e.into()),
+        Box::new(move |cc| {
+            match MyLinkDesktopApp::new(
+                cc,
+                #[cfg(windows)]
+                activate_event,
+            ) {
+                Ok(app) => Ok(Box::new(app)),
+                Err(e) => Err(e.into()),
+            }
         }),
     )
 }

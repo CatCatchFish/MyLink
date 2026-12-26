@@ -186,9 +186,18 @@ impl ServiceController {
         let peer_override = if cfg.peer.trim().is_empty() {
             None
         } else {
-            let addr: std::net::SocketAddr = cfg.peer.trim().parse().map_err(|_| {
-                anyhow::anyhow!("Mac 地址格式应为 IP:端口，例如 192.168.1.123:24800")
-            })?;
+            let normalized = cfg
+                .peer
+                .trim()
+                .replace('：', ":")
+                .replace('。', ".");
+            let addr: std::net::SocketAddr = if let Ok(sa) = normalized.parse() {
+                sa
+            } else if let Ok(ip) = normalized.parse::<std::net::IpAddr>() {
+                std::net::SocketAddr::new(ip, mylink_net::DEFAULT_PORT)
+            } else {
+                anyhow::bail!("Mac 地址格式应为 IP 或 IP:端口，例如 192.168.1.123:24800");
+            };
             Some(addr)
         };
 
@@ -378,7 +387,7 @@ impl ServiceController {
                 queue.reset(false);
                 router.lock().unwrap().on_peer_connected(mac_geom);
 
-                let (clip_tx, clip_rx) = tokio::sync::mpsc::channel(4);
+                let (clip_tx, clip_rx) = tokio::sync::mpsc::channel(8);
                 let clip_sync = ClipboardSync::start(clipboard_enabled.clone(), clip_tx);
 
                 let mut stopped = false;
@@ -398,7 +407,7 @@ impl ServiceController {
                             }
                             router.lock().unwrap().update_mac_geometry(geom);
                         },
-                        |text| clip_sync.apply_remote(text),
+                        |msg| clip_sync.handle_remote(msg),
                         |jpeg| status.lock().unwrap().mac_preview = Some(Arc::new(jpeg)),
                     ) => res,
                     _ = overflow.notified() => Err(anyhow::anyhow!("输入队列饱和或捕获模式切换失败")),
@@ -753,7 +762,7 @@ impl ServiceController {
                 let path = wallpaper.clone().filter(|_| channel.supports_preview);
                 let cache = cached.clone();
                 sessions.spawn(async move {
-                    let (clip_tx, clip_rx) = tokio::sync::mpsc::channel(4);
+                    let (clip_tx, clip_rx) = tokio::sync::mpsc::channel(8);
                     // Use the existing low-priority outbound queue; never block heartbeats
                     // on image decoding. The sender belongs only to this TLS session.
                     if let Some(path) = path {
@@ -773,7 +782,7 @@ impl ServiceController {
                         &queue,
                         session::LIVENESS,
                         clip_rx,
-                        |text| clip_sync.apply_remote(text),
+                        |msg| clip_sync.handle_remote(msg),
                     )
                     .await
                     {

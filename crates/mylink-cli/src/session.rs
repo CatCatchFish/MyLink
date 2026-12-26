@@ -9,6 +9,16 @@ use tokio::time::{timeout, Duration, Instant};
 pub const LIVENESS: Duration = Duration::from_secs(12);
 const WRITE_LIMIT: Duration = Duration::from_secs(3);
 
+fn is_clipboard_frame(msg: &WireMessage) -> bool {
+    matches!(
+        msg,
+        ClipboardText { .. }
+            | ClipboardImageStart { .. }
+            | ClipboardChunk { .. }
+            | ClipboardFinish { .. }
+    )
+}
+
 #[cfg(any(windows, test))]
 pub async fn host(
     channel: WireChannel,
@@ -16,7 +26,7 @@ pub async fn host(
     batch: Duration,
     clip_rx: mpsc::Receiver<WireMessage>,
     update: impl Fn(mylink_core::DesktopGeometry),
-    on_clipboard: impl Fn(String),
+    on_clipboard: impl Fn(WireMessage),
 ) -> Result<()> {
     host_with_preview(channel, queue, batch, clip_rx, update, on_clipboard, |_| {}).await
 }
@@ -28,7 +38,7 @@ pub async fn host_with_preview(
     batch: Duration,
     clip_rx: mpsc::Receiver<WireMessage>,
     update: impl Fn(mylink_core::DesktopGeometry),
-    on_clipboard: impl Fn(String),
+    on_clipboard: impl Fn(WireMessage),
     on_preview: impl FnOnce(Vec<u8>),
 ) -> Result<()> {
     let mut preview = channel.supports_preview.then_some(on_preview);
@@ -52,9 +62,10 @@ pub async fn host_with_preview(
                 }
                 ClipboardText { text } => {
                     if text.len() <= MAX_CLIPBOARD_TEXT_BYTES {
-                        on_clipboard(text);
+                        on_clipboard(ClipboardText { text });
                     }
                 }
+                msg if is_clipboard_frame(&msg) => on_clipboard(msg),
                 WallpaperPreview { jpeg } => {
                     if let Some(deliver) = preview.take() {
                         if !jpeg.is_empty() && jpeg.len() <= mylink_protocol::MAX_WALLPAPER_BYTES {
@@ -165,7 +176,7 @@ pub async fn receiver(
     queue: &InputQueue,
     idle: Duration,
     mut clip_rx: mpsc::Receiver<WireMessage>,
-    on_clipboard: impl Fn(String),
+    on_clipboard: impl Fn(WireMessage),
 ) -> Result<()> {
     let (mut reader, mut writer) = channel.split();
     let (pong_tx, mut pong_rx) = mpsc::channel::<WireMessage>(16);
@@ -191,8 +202,12 @@ pub async fn receiver(
                 }
                 ClipboardText { text } => {
                     if text.len() <= MAX_CLIPBOARD_TEXT_BYTES {
-                        on_clipboard(text);
+                        on_clipboard(ClipboardText { text });
                     }
+                    continue;
+                }
+                msg if is_clipboard_frame(&msg) => {
+                    on_clipboard(msg);
                     continue;
                 }
                 FocusEnter { epoch, x, y }
@@ -443,8 +458,8 @@ mod tests {
         let (client, server) = pair().await;
         let tx = InputQueue::default();
         let rx = InputQueue::default();
-        let (host_clip_tx, host_clip_rx) = mpsc::channel(4);
-        let (mac_clip_tx, mac_clip_rx) = mpsc::channel(4);
+        let (host_clip_tx, host_clip_rx) = mpsc::channel(8);
+        let (mac_clip_tx, mac_clip_rx) = mpsc::channel(8);
         let (got_on_win_tx, mut got_on_win_rx) = mpsc::unbounded_channel();
         let (got_on_mac_tx, mut got_on_mac_rx) = mpsc::unbounded_channel();
 
@@ -455,12 +470,52 @@ mod tests {
                 })
                 .await
                 .unwrap();
+            host_clip_tx
+                .send(ClipboardImageStart {
+                    transfer_id: 7,
+                    total_bytes: 4,
+                    sha256: [0xAB; 32],
+                })
+                .await
+                .unwrap();
+            host_clip_tx
+                .send(ClipboardChunk {
+                    transfer_id: 7,
+                    data: vec![1, 2, 3, 4],
+                })
+                .await
+                .unwrap();
+            host_clip_tx
+                .send(ClipboardFinish { transfer_id: 7 })
+                .await
+                .unwrap();
+
             mac_clip_tx
                 .send(ClipboardText {
                     text: "hello from macos 剪切板".into(),
                 })
                 .await
                 .unwrap();
+            mac_clip_tx
+                .send(ClipboardImageStart {
+                    transfer_id: 9,
+                    total_bytes: 3,
+                    sha256: [0xCD; 32],
+                })
+                .await
+                .unwrap();
+            mac_clip_tx
+                .send(ClipboardChunk {
+                    transfer_id: 9,
+                    data: vec![9, 8, 7],
+                })
+                .await
+                .unwrap();
+            mac_clip_tx
+                .send(ClipboardFinish { transfer_id: 9 })
+                .await
+                .unwrap();
+
             tx.push(FocusEnter {
                 epoch: 1,
                 x: 5.,
@@ -471,22 +526,58 @@ mod tests {
 
             assert_eq!(
                 got_on_mac_rx.recv().await.unwrap(),
-                "hello from windows 你好"
+                ClipboardText {
+                    text: "hello from windows 你好".into()
+                }
+            );
+            assert!(matches!(
+                got_on_mac_rx.recv().await.unwrap(),
+                ClipboardImageStart { transfer_id: 7, .. }
+            ));
+            assert_eq!(
+                got_on_mac_rx.recv().await.unwrap(),
+                ClipboardChunk {
+                    transfer_id: 7,
+                    data: vec![1, 2, 3, 4],
+                }
+            );
+            assert_eq!(
+                got_on_mac_rx.recv().await.unwrap(),
+                ClipboardFinish { transfer_id: 7 }
+            );
+
+            assert_eq!(
+                got_on_win_rx.recv().await.unwrap(),
+                ClipboardText {
+                    text: "hello from macos 剪切板".into()
+                }
+            );
+            assert!(matches!(
+                got_on_win_rx.recv().await.unwrap(),
+                ClipboardImageStart { transfer_id: 9, .. }
+            ));
+            assert_eq!(
+                got_on_win_rx.recv().await.unwrap(),
+                ClipboardChunk {
+                    transfer_id: 9,
+                    data: vec![9, 8, 7],
+                }
             );
             assert_eq!(
                 got_on_win_rx.recv().await.unwrap(),
-                "hello from macos 剪切板"
+                ClipboardFinish { transfer_id: 9 }
             );
+
             assert!(matches!(rx.next(None).await, FocusEnter { .. }));
             assert!(matches!(rx.next(None).await, FocusLeave { .. }));
         };
 
         tokio::select! {
-            e = host(client, &tx, Duration::from_millis(40), host_clip_rx, |_| {}, move |t| {
-                let _ = got_on_win_tx.send(t);
+            e = host(client, &tx, Duration::from_millis(40), host_clip_rx, |_| {}, move |m| {
+                let _ = got_on_win_tx.send(m);
             }) => panic!("{e:?}"),
-            e = receiver(server, &rx, LIVENESS, mac_clip_rx, move |t| {
-                let _ = got_on_mac_tx.send(t);
+            e = receiver(server, &rx, LIVENESS, mac_clip_rx, move |m| {
+                let _ = got_on_mac_tx.send(m);
             }) => panic!("{e:?}"),
             _ = exercise => (),
             _ = tokio::time::sleep(Duration::from_secs(3)) => panic!("stalled"),

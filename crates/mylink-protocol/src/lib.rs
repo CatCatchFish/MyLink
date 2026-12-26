@@ -16,6 +16,12 @@ pub const MAX_FRAME_LEN: usize = 4 * 1024 * 1024;
 /// Maximum UTF-8 byte length for a synchronized clipboard text payload (2 MiB).
 pub const MAX_CLIPBOARD_TEXT_BYTES: usize = 2 * 1024 * 1024;
 
+/// Maximum compressed PNG byte length for a synchronized clipboard image (16 MiB).
+pub const MAX_CLIPBOARD_IMAGE_BYTES: usize = 16 * 1024 * 1024;
+
+/// Chunk size for streaming clipboard images without blocking input/heartbeats.
+pub const CLIPBOARD_CHUNK_BYTES: usize = 128 * 1024;
+
 type HmacSha256 = Hmac<Sha256>;
 
 #[derive(Debug, thiserror::Error)]
@@ -85,6 +91,19 @@ pub enum WireMessage {
     ClipboardText { text: String },
     /// Optional, one per authenticated desktop session negotiated via ALPN.
     WallpaperPreview { jpeg: Vec<u8> },
+    /// Starts a chunked PNG clipboard image transfer.
+    ClipboardImageStart {
+        transfer_id: u64,
+        total_bytes: u32,
+        sha256: [u8; 32],
+    },
+    /// Streams a chunk (<= `CLIPBOARD_CHUNK_BYTES`) of an active clipboard image transfer.
+    ClipboardChunk {
+        transfer_id: u64,
+        data: Vec<u8>,
+    },
+    /// Commits an active chunked clipboard image transfer after SHA-256 verification.
+    ClipboardFinish { transfer_id: u64 },
 }
 
 /// Derives a channel-bound mutual-authentication proof tying the shared secret/PIN

@@ -390,7 +390,7 @@ async fn run_windows_host(
 
         queue.reset(false);
         router.lock().unwrap().on_peer_connected(mac_geom);
-        let (clip_tx, clip_rx) = tokio::sync::mpsc::channel(4);
+        let (clip_tx, clip_rx) = tokio::sync::mpsc::channel(8);
         let clip_sync = ClipboardSync::start(
             Arc::new(std::sync::atomic::AtomicBool::new(true)),
             clip_tx,
@@ -402,7 +402,7 @@ async fn run_windows_host(
                 batch,
                 clip_rx,
                 |geom| router.lock().unwrap().update_mac_geometry(geom),
-                |text| clip_sync.apply_remote(text),
+                |msg| clip_sync.handle_remote(msg),
             ) => result,
             _ = overflow.notified() => Err(anyhow::anyhow!("input queue saturated or capture mode change failed")),
         };
@@ -602,7 +602,7 @@ async fn run_macos_receiver(
 
         let queue = inbox.clone();
         sessions.spawn(async move {
-            let (clip_tx, clip_rx) = tokio::sync::mpsc::channel(4);
+            let (clip_tx, clip_rx) = tokio::sync::mpsc::channel(8);
             let clip_sync = ClipboardSync::start(
                 Arc::new(std::sync::atomic::AtomicBool::new(true)),
                 clip_tx,
@@ -612,7 +612,7 @@ async fn run_macos_receiver(
                 &queue,
                 session::LIVENESS,
                 clip_rx,
-                |text| clip_sync.apply_remote(text),
+                |msg| clip_sync.handle_remote(msg),
             )
             .await
             {
