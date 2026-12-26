@@ -2,6 +2,7 @@
 //! plus shared USB HID keymap tables.
 
 pub mod keymap;
+pub mod locator;
 
 #[cfg(any(windows, test))]
 mod park;

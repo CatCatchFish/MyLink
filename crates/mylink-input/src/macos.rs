@@ -219,6 +219,7 @@ pub struct MacInjector {
     source: CGEventSourceRef,
     cursor: Point,
     cursor_hidden: bool,
+    shake: crate::locator::Shake,
     natural_scroll: bool,
     held_keys: HashSet<KeyCode>,
     held_buttons: HashSet<MouseButton>,
@@ -252,6 +253,7 @@ impl MacInjector {
             source,
             cursor: Point::new(100.0, 100.0),
             cursor_hidden: false,
+            shake: Default::default(),
             natural_scroll,
             held_keys: HashSet::new(),
             held_buttons: HashSet::new(),
@@ -291,6 +293,7 @@ impl MacInjector {
     }
 
     pub fn focus_enter(&mut self, x: f64, y: f64) {
+        self.shake = Default::default();
         self.delta_acc_x = 0.0;
         self.delta_acc_y = 0.0;
         self.scroll_acc_x = 0.0;
@@ -316,6 +319,11 @@ impl MacInjector {
     }
 
     pub fn move_pointer(&mut self, x: f64, y: f64, dx: f64, dy: f64) {
+        if self.held_buttons.is_empty() {
+            self.shake.movement(dx, dy);
+        } else {
+            self.shake = Default::default();
+        }
         self.cursor = Point::new(x, y);
         let pt = quartz_point(x, y);
 
@@ -351,6 +359,10 @@ impl MacInjector {
     }
 
     pub fn button(&mut self, button: MouseButton, pressed: bool) {
+        if pressed {
+            self.shake = Default::default();
+            crate::locator::cancel();
+        }
         let pt = quartz_point(self.cursor.x, self.cursor.y);
         let btn_num = mouse_button_num(button);
 
@@ -439,6 +451,15 @@ impl MacInjector {
             return;
         }
 
+        if let Some(nx) = keymap::mac_system_key(code) {
+            // Only continuous controls should repeat. Repeating play or mute
+            // toggles would undo the original press.
+            if !repeat || nx <= 3 {
+                self.post_media(nx, pressed, repeat);
+            }
+            return;
+        }
+
         // Map Caps Lock to macOS's native input-source switch shortcut (Control + Space)
         // with explicit inter-event spacing so macOS both shows its native indicator
         // and reliably commits the input-source switch (even when batched together).
@@ -483,6 +504,30 @@ impl MacInjector {
         self.post_key_event(mac_vk, pressed, code.is_modifier(), repeat);
     }
 
+    fn post_media(&self, nx: u16, down: bool, repeat: bool) {
+        use objc2_app_kit::{NSEvent, NSEventModifierFlags, NSEventType};
+        use objc2_foundation::NSPoint;
+        objc2::rc::autoreleasepool(|_| {
+            // NX_SUBTYPE_AUX_CONTROL_BUTTONS: high word = key type,
+            // low word = key state and autorepeat bit.
+            let state = if down { 0xA00 } else { 0xB00 };
+            let data = ((nx as isize) << 16) | state | isize::from(repeat);
+            let event=NSEvent::otherEventWithType_location_modifierFlags_timestamp_windowNumber_context_subtype_data1_data2(
+                NSEventType::SystemDefined, NSPoint::new(0.,0.),
+                NSEventModifierFlags::from_bits_retain(state as usize | self.current_flags() as usize),
+                0.,0,None,8,data,-1);
+            if let Some(cg) = event.and_then(|e| e.CGEvent()) {
+                let ev = std::ptr::from_ref(&*cg).cast_mut().cast();
+                unsafe {
+                    CGEventSetIntegerValueField(ev, K_CG_EVENT_SOURCE_USER_DATA, MYLINK_USER_DATA);
+                    CGEventPost(K_CG_HID_EVENT_TAP, ev);
+                }
+            } else {
+                warn!("Unable to create macOS system key event");
+            }
+        });
+    }
+
     fn post_key_event(&self, mac_vk: u16, pressed: bool, is_mod: bool, repeat: bool) {
         let ev = unsafe { CGEventCreateKeyboardEvent(self.source, mac_vk, pressed) };
         if ev.is_null() {
@@ -494,7 +539,15 @@ impl MacInjector {
             } else {
                 CGEventSetIntegerValueField(ev, K_CG_KEYBOARD_EVENT_AUTOREPEAT, i64::from(repeat));
             }
-            CGEventSetFlags(ev, self.current_flags());
+            let function_flag = if matches!(
+                mac_vk,
+                0x7A | 0x78 | 0x63 | 0x76 | 0x60 | 0x61 | 0x62 | 0x64 | 0x65 | 0x6D | 0x67 | 0x6F
+            ) {
+                1 << 23
+            } else {
+                0
+            };
+            CGEventSetFlags(ev, self.current_flags() | function_flag);
             CGEventSetIntegerValueField(ev, K_CG_EVENT_SOURCE_USER_DATA, MYLINK_USER_DATA);
             CGEventPost(K_CG_HID_EVENT_TAP, ev);
             CFRelease(ev);
@@ -503,6 +556,8 @@ impl MacInjector {
 
     /// Releases every key and mouse button currently held remotely (anti-stuck-keys).
     pub fn release_all(&mut self) {
+        crate::locator::cancel();
+        self.shake = Default::default();
         self.last_click = None;
         self.caps_space_down_at = None;
         let keys: Vec<KeyCode> = self.held_keys.iter().copied().collect();
@@ -573,10 +628,7 @@ fn enable_background_cursor() {
         if conn_sym.is_null() {
             conn_sym = dlsym(RTLD_DEFAULT, b"_CGSDefaultConnection\0".as_ptr().cast());
         }
-        let prop_sym = dlsym(
-            RTLD_DEFAULT,
-            b"CGSSetConnectionProperty\0".as_ptr().cast(),
-        );
+        let prop_sym = dlsym(RTLD_DEFAULT, b"CGSSetConnectionProperty\0".as_ptr().cast());
         if conn_sym.is_null() || prop_sym.is_null() {
             warn!("CGS cursor property symbols unavailable; background cursor hiding may fail");
             return;

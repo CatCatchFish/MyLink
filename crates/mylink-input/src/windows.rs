@@ -62,6 +62,8 @@ struct HookState {
     park: Point,
     parking: crate::park::Parking,
     returning: crate::park::ReturnGuard,
+    shake: RefCell<crate::locator::Shake>,
+    dragging: std::cell::Cell<u8>,
     cover_hwnd: HWND,
     pending_cmd: Arc<std::sync::Mutex<Option<ModeCmd>>>,
     /// True between queuing a mode transition and completing the tagged warp;
@@ -284,6 +286,8 @@ fn run_hook_thread(
             park,
             parking: Default::default(),
             returning: Default::default(),
+            shake: Default::default(),
+            dragging: Default::default(),
             cover_hwnd,
             pending_cmd,
             transition_fenced,
@@ -338,6 +342,10 @@ fn run_hook_thread(
         if ret.0 <= 0 {
             break;
         }
+        if msg.message == crate::locator::win::SHOW && msg.hwnd.0.is_null() {
+            crate::locator::win::animate(msg.wParam.0);
+            continue;
+        }
         if msg.message == WM_MYLINK_SET_MODE {
             apply_pending_mode();
             continue;
@@ -348,6 +356,7 @@ fn run_hook_thread(
         }
     }
 
+    crate::locator::cancel();
     // Always restore cursor cover before exit.
     unsafe {
         let _ = ShowWindow(cover_hwnd, SW_HIDE);
@@ -374,6 +383,9 @@ fn apply_pending_mode() {
             return;
         }
 
+        crate::locator::cancel();
+        *state.shake.get_mut() = Default::default();
+        state.dragging.set(0);
         match cmd.mode {
             CaptureMode::Remote => {
                 state.returning = Default::default();
@@ -710,6 +722,26 @@ unsafe extern "system" fn low_level_mouse_proc(
         };
 
         let disp = (state.callback)(&captured);
+        if state.mode == CaptureMode::Local && disp == Disposition::Pass {
+            match captured.event {
+                InputEvent::PointerDelta { dx, dy } if state.dragging.get() == 0 => {
+                    state.shake.borrow_mut().movement(dx, dy)
+                }
+                InputEvent::Button { pressed, .. } => {
+                    let n = state.dragging.get();
+                    state.dragging.set(if pressed {
+                        n.saturating_add(1)
+                    } else {
+                        n.saturating_sub(1)
+                    });
+                    *state.shake.borrow_mut() = Default::default();
+                    if pressed {
+                        crate::locator::cancel();
+                    }
+                }
+                _ => {}
+            }
+        }
         disp == Disposition::Swallow
     });
 
@@ -770,4 +802,35 @@ unsafe extern "system" fn low_level_keyboard_proc(
     } else {
         unsafe { CallNextHookEx(HHOOK::default(), code, wparam, lparam) }
     }
+}
+
+#[test]
+fn remote_function_row_suppresses_both_windows_messages() {
+    HOOK_STATE.with(|cell| {
+        *cell.borrow_mut() = Some(HookState {
+            callback: Arc::new(|_| Disposition::Swallow),
+            mode: CaptureMode::Remote,
+            park: Point::new(0., 0.),
+            parking: Default::default(),
+            returning: Default::default(),
+            shake: Default::default(),
+            dragging: Default::default(),
+            cover_hwnd: HWND::default(),
+            pending_cmd: Default::default(),
+            transition_fenced: Default::default(),
+        });
+    });
+    for vk in 0x70..=0x7b {
+        let key = KBDLLHOOKSTRUCT {
+            vkCode: vk,
+            ..Default::default()
+        };
+        for msg in [WM_KEYDOWN, WM_KEYUP] {
+            let result = unsafe {
+                low_level_keyboard_proc(0, WPARAM(msg as usize), LPARAM(&key as *const _ as isize))
+            };
+            assert_eq!(result.0, 1);
+        }
+    }
+    HOOK_STATE.with(|cell| *cell.borrow_mut() = None);
 }

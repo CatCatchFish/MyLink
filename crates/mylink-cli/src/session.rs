@@ -167,11 +167,20 @@ async fn send_input(
         if !batch.is_zero() {
             let now = Instant::now();
             let next = pacer.sent(now, batch);
-            release_due = Some(now + batch);
+            // Bound key and click latency without increasing the steady
+            // pointer send rate. Keep this future alive across clipboard chunks.
+            let action_due = now + batch.min(Duration::from_millis(16));
+            release_due = Some(action_due);
+            let action = queue.wait_for_action(action_due);
+            tokio::pin!(action);
             loop {
                 let clip_msg = tokio::select! {
                     biased;
                     _ = queue.wait_for_focus() => {
+                        pacer = Pacer::default();
+                        break;
+                    }
+                    _ = &mut action, if action_due < next => {
                         pacer = Pacer::default();
                         break;
                     }
@@ -628,7 +637,11 @@ mod tests {
         let worker = crate::motion::Motion::new(None).run(&rx, stopped, |msg| {
             events.send(msg).unwrap();
         });
-        let enter = FocusEnter { epoch: 1, x: 1439., y: 450. };
+        let enter = FocusEnter {
+            epoch: 1,
+            x: 1439.,
+            y: 450.,
+        };
         tx.push(enter.clone()).unwrap();
         for i in 1..=12 {
             tx.push(PointerMove {
@@ -637,7 +650,8 @@ mod tests {
                 y: 450.,
                 dx: -60.,
                 dy: 0.,
-            }).unwrap();
+            })
+            .unwrap();
         }
         let check = async {
             assert_eq!(output.recv().await.unwrap(), enter);

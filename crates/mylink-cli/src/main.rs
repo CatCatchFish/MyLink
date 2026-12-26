@@ -121,6 +121,9 @@ impl From<KeymapArg> for KeyMapPreset {
 
 #[tokio::main(worker_threads = 2)]
 async fn main() -> Result<()> {
+    // The command-line receiver has no AppKit main loop to display a panel.
+    #[cfg(target_os = "macos")]
+    mylink_input::locator::set_enabled(false);
     let cli = Cli::parse();
     let secret = match &cli.command {
         Command::Host { pin, .. } => Some(pin),
@@ -156,6 +159,7 @@ async fn main() -> Result<()> {
                     mylink_router::RouterConfig {
                         mac_edge: edge.into(),
                         keymap: keymap.into(),
+                        mac_function_row: true,
                         pointer_speed: speed,
                         scroll_speed,
                         edge_resistance_px: edge_resistance,
@@ -268,6 +272,7 @@ async fn run_windows_host(
         scroll_speed,
         edge_resistance_px: edge_resistance,
         edge_offset: _,
+        mac_function_row: _,
     } = config;
     info!("Input batch interval: {} ms", batch.as_millis());
     anyhow::ensure!(

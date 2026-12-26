@@ -19,6 +19,7 @@ pub struct RouterConfig {
     pub mac_edge: EdgeSide,
     /// Modifier key mapping preset when sending keys to macOS.
     pub keymap: KeyMapPreset,
+    pub mac_function_row: bool,
     /// Pointer speed multiplier applied when moving on macOS (1.0 = auto scale by display height ratio).
     pub pointer_speed: f64,
     /// Scroll speed multiplier when sending wheel events to macOS.
@@ -35,6 +36,7 @@ impl Default for RouterConfig {
         Self {
             mac_edge: EdgeSide::Right,
             keymap: KeyMapPreset::CtrlAsCmd,
+            mac_function_row: true,
             pointer_speed: 1.0,
             scroll_speed: 1.0,
             edge_resistance_px: 2.0,
@@ -200,7 +202,10 @@ impl HostRouter {
 
     /// Toggle focus programmatically (e.g., via shortcut).
     pub fn toggle_focus(&mut self) {
-        if !self.connected || self.paused || (!self.remote_focus && !self.pressed_buttons.is_empty()) {
+        if !self.connected
+            || self.paused
+            || (!self.remote_focus && !self.pressed_buttons.is_empty())
+        {
             return;
         }
         if self.remote_focus {
@@ -265,6 +270,11 @@ impl HostRouter {
             // Key repeat or fresh down: preserve original DOWN destination to prevent stuck keys.
             if let Some(&route) = self.pressed_keys.get(&code) {
                 return match route {
+                    // A held local F-key must stop repeating when focus leaves
+                    // Windows. Its eventual release still belongs to Windows.
+                    KeyRoute::Local if self.remote_focus && is_function_key(code) => {
+                        Disposition::Swallow
+                    }
                     KeyRoute::Local => Disposition::Pass,
                     KeyRoute::Suppressed => Disposition::Swallow,
                     KeyRoute::Remote(mapped) => {
@@ -279,7 +289,14 @@ impl HostRouter {
             }
 
             if self.remote_focus && self.connected {
-                let mapped = map_key_win_to_mac(self.cfg.keymap, code);
+                let mapped = if self.cfg.mac_function_row
+                    && is_function_key(code)
+                    && !self.physical_down.iter().any(|k| k.is_modifier())
+                {
+                    mac_function(code)
+                } else {
+                    map_key_win_to_mac(self.cfg.keymap, code)
+                };
                 self.pressed_keys.insert(code, KeyRoute::Remote(mapped));
                 self.outputs.push(RouterOutput::Send(WireMessage::Key {
                     epoch: self.epoch,
@@ -702,7 +719,25 @@ fn opposite_edge(
         .unwrap_or(entry)
 }
 
-/// Maps a Windows physical HID key to the target macOS HID key according to user preset.
+fn is_function_key(code: KeyCode) -> bool {
+    code.page() == KeyCode::PAGE_KEYBOARD && (0x3A..=0x45).contains(&code.usage())
+}
+
+fn mac_function(code: KeyCode) -> KeyCode {
+    KeyCode::consumer(match code.usage() {
+        0x3A => 0x70,
+        0x3B => 0x6F, // F1/F2 display brightness
+        0x40 => 0xB6,
+        0x41 => 0xCD,
+        0x42 => 0xB5, // F7..F9 transport
+        0x43 => 0xE2,
+        0x44 => 0xEA,
+        0x45 => 0xE9, // F10..F12 audio
+        _ => return code,
+    })
+}
+
+/// Map physical keys according to the modifier preset.
 pub fn map_key_win_to_mac(preset: KeyMapPreset, code: KeyCode) -> KeyCode {
     match preset {
         KeyMapPreset::CtrlAsCmd => match code {
@@ -744,6 +779,61 @@ mod tests {
             is_primary: true,
         }]);
         (win, mac)
+    }
+
+    #[test]
+    fn function_row_follows_focus_and_keeps_chords_and_release_destination() {
+        let (win, mac) = test_geoms();
+        let mut r = HostRouter::new(RouterConfig::default(), win);
+        r.on_peer_connected(mac);
+        let f5 = KeyCode::keyboard(0x3e);
+        assert_eq!(r.handle_key(f5, true), Disposition::Pass);
+        r.toggle_focus();
+        assert_eq!(r.handle_key(f5, true), Disposition::Swallow);
+        assert_eq!(r.handle_key(f5, false), Disposition::Pass);
+        r.drain_outputs();
+        for (idx, usage) in [0x70, 0x6f, 0, 0, 0, 0, 0xb6, 0xcd, 0xb5, 0xe2, 0xea, 0xe9]
+            .into_iter()
+            .enumerate()
+        {
+            let raw = KeyCode::keyboard(0x3a + idx as u16);
+            let expected = if usage == 0 {
+                raw
+            } else {
+                KeyCode::consumer(usage)
+            };
+            for pressed in [true, false] {
+                assert_eq!(r.handle_key(raw, pressed), Disposition::Swallow);
+                assert_eq!(
+                    r.drain_outputs(),
+                    vec![RouterOutput::Send(WireMessage::Key {
+                        epoch: r.epoch(),
+                        code: expected,
+                        pressed
+                    })]
+                );
+            }
+        }
+        let f12 = KeyCode::keyboard(0x45);
+        r.handle_key(KeyCode::LEFT_CTRL, true);
+        r.handle_key(f12, true);
+        r.handle_key(KeyCode::LEFT_CTRL, false);
+        r.handle_key(f12, false);
+        assert_eq!(
+            r.drain_outputs()
+                .iter()
+                .filter(|o| matches!(o,RouterOutput::Send(WireMessage::Key{code,..}) if *code==f12))
+                .count(),
+            2
+        );
+        r.cfg.mac_function_row = false;
+        r.handle_key(f12, true);
+        assert!(
+            matches!(r.drain_outputs()[0], RouterOutput::Send(WireMessage::Key {code,..}) if code==f12)
+        );
+        r.toggle_focus();
+        assert_eq!(r.handle_key(f12, false), Disposition::Swallow);
+        assert_eq!(r.handle_key(f12, true), Disposition::Pass);
     }
 
     #[test]

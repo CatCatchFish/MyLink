@@ -23,6 +23,7 @@ pub struct InputQueue {
     state: Mutex<State>,
     ready: Notify,
     focus_ready: Notify,
+    action_ready: Notify,
     /// Optional sub-batch bucketing window for PointerMove waypoints.
     /// `None` coalesces all adjacent moves into one; `Some(Duration::ZERO)` keeps
     /// up to `max_trailing_moves` distinct received waypoints before coalescing.
@@ -36,6 +37,7 @@ impl Default for InputQueue {
             state: Mutex::new(State::default()),
             ready: Notify::new(),
             focus_ready: Notify::new(),
+            action_ready: Notify::new(),
             move_bucket: None,
             max_trailing_moves: 1,
         }
@@ -48,6 +50,7 @@ impl InputQueue {
             state: Mutex::new(State::default()),
             ready: Notify::new(),
             focus_ready: Notify::new(),
+            action_ready: Notify::new(),
             move_bucket: Some(bucket),
             max_trailing_moves: max_trailing_moves.max(1),
         }
@@ -124,12 +127,35 @@ impl InputQueue {
         if matches!(msg, FocusEnter { .. } | FocusLeave { .. }) {
             self.focus_ready.notify_one();
         }
+        if matches!(msg, Key { .. } | Button { .. }) {
+            self.action_ready.notify_one();
+        }
         st.items.push_back(msg);
         // Also wake a paced consumer when a click/key follows a move.
         if st.items.len() <= 2 {
             self.ready.notify_one();
         }
         Ok(())
+    }
+
+    // Keep the FIFO intact: an early write includes moves preceding a click.
+    // A stale notification from a previous batch must not accelerate motion.
+    #[cfg(any(windows, test))]
+    pub async fn wait_for_action(&self, earliest: Instant) {
+        loop {
+            self.action_ready.notified().await;
+            if self
+                .state
+                .lock()
+                .unwrap()
+                .items
+                .iter()
+                .any(|m| matches!(m, Key { .. } | Button { .. }))
+            {
+                sleep_until(earliest).await;
+                return;
+            }
+        }
     }
 
     // Interrupt pacing without dequeuing out of order. A notification may
@@ -234,6 +260,34 @@ mod tests {
             dx: 1.,
             dy: 0.,
         }
+    }
+
+    #[tokio::test]
+    async fn button_interrupts_long_batches_without_overtaking_motion() {
+        let q = InputQueue::default();
+        let click = Button {
+            epoch: 1,
+            button: mylink_core::MouseButton::Left,
+            pressed: true,
+        };
+        q.push(movement(12.)).unwrap();
+        q.push(click.clone()).unwrap();
+        let floor = Instant::now() + Duration::from_millis(8);
+        tokio::time::timeout(Duration::from_millis(300), q.wait_for_action(floor))
+            .await
+            .unwrap();
+        assert!(Instant::now() >= floor);
+        let mut batch = Vec::new();
+        q.drain_into(&mut batch);
+        assert_eq!(batch, vec![movement(12.), click.clone()]);
+        q.push(click).unwrap();
+        q.drain_into(&mut batch);
+        q.push(movement(20.)).unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(15), q.wait_for_action(floor))
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]

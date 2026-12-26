@@ -9,6 +9,8 @@ use mylink_core::KeyCode;
 pub fn win_scancode_to_hid(scan_code: u32, extended: bool, vk: u32) -> Option<KeyCode> {
     // Handle Pause / NumLock / PrintScreen / media keys by VK where scancodes collide.
     match vk {
+        // Some keyboards report VK_Fn without a scan code or with an E0 prefix.
+        0x70..=0x7B => return Some(KeyCode::keyboard((vk - 0x70 + 0x3A) as u16)),
         0xAD => return Some(KeyCode::consumer(0xE2)), // VK_VOLUME_MUTE
         0xAE => return Some(KeyCode::consumer(0xEA)), // VK_VOLUME_DOWN
         0xAF => return Some(KeyCode::consumer(0xE9)), // VK_VOLUME_UP
@@ -263,9 +265,52 @@ pub fn hid_to_mac_vk(code: KeyCode) -> Option<u16> {
     Some(vk)
 }
 
+/// USB Consumer usages to macOS NX_KEYTYPE values.
+pub fn mac_system_key(code: KeyCode) -> Option<u16> {
+    if code.page() != KeyCode::PAGE_CONSUMER {
+        return None;
+    }
+    Some(match code.usage() {
+        0xE9 => 0,
+        0xEA => 1, // Volume
+        0x6F => 2,
+        0x70 => 3, // Brightness
+        0xE2 => 7, // Mute
+        0xCD => 16,
+        0xB5 => 17,
+        0xB6 => 18, // Play, next, previous
+        _ => return None,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn function_row_prefers_vk_and_preserves_media_keys() {
+        for i in 0..12 {
+            for (scan, extended) in [(0, false), (0x20, true), (0x20, false)] {
+                let key = win_scancode_to_hid(scan, extended, 0x70 + i).unwrap();
+                assert_eq!(key, KeyCode::keyboard(0x3a + i as u16));
+                assert!(hid_to_mac_vk(key).is_some());
+                assert_eq!(mac_system_key(key), None);
+            }
+        }
+        for (vk, nx) in [
+            (0xad, 7),
+            (0xae, 1),
+            (0xaf, 0),
+            (0xb0, 17),
+            (0xb1, 18),
+            (0xb3, 16),
+        ] {
+            assert_eq!(
+                mac_system_key(win_scancode_to_hid(0, true, vk).unwrap()),
+                Some(nx)
+            );
+        }
+    }
 
     #[test]
     fn maps_common_windows_keys_to_mac_vk() {

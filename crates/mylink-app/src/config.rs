@@ -39,6 +39,8 @@ pub struct AppConfig {
     pub batch_version: u8,
     pub host_auto_start: bool,
     pub start_minimized: bool,
+    pub mac_function_row: bool,
+    pub shake_to_find: bool,
 
     // Shared settings
     pub clipboard_sync: bool,
@@ -68,6 +70,8 @@ impl Default for AppConfig {
             batch_version: 1,
             host_auto_start: false,
             start_minimized: false,
+            mac_function_row: true,
+            shake_to_find: true,
 
             clipboard_sync: true,
             dark_mode: false,
@@ -184,6 +188,7 @@ impl AppConfig {
         mylink_router::RouterConfig {
             mac_edge: self.mac_edge,
             keymap: self.keymap,
+            mac_function_row: self.mac_function_row,
             pointer_speed: self.pointer_speed,
             scroll_speed: self.scroll_speed,
             edge_resistance_px: self.edge_resistance_px,

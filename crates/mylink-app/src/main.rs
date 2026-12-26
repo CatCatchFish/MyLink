@@ -510,6 +510,7 @@ impl MyLinkDesktopApp {
         install_cjk_fonts(&cc.egui_ctx);
 
         let cfg = AppConfig::load();
+        mylink_input::locator::set_enabled(cfg.shake_to_find);
         // Keep the generated pairing code stable even if no preference is edited.
         #[cfg(target_os = "macos")]
         if !AppConfig::config_path().exists() {
@@ -621,6 +622,7 @@ impl MyLinkDesktopApp {
 
     fn mark_dirty(&mut self) {
         self.cfg.sanitize();
+        mylink_input::locator::set_enabled(self.cfg.shake_to_find);
         self.dirty_config = true;
         self.controller.apply_live_config(&self.cfg);
     }
@@ -1289,6 +1291,20 @@ impl MyLinkDesktopApp {
         ui.add_space(12.0);
     }
 
+    fn render_locator(&mut self, ui: &mut egui::Ui, theme: &MacTheme) {
+        ui_mac::oink_row(
+            ui,
+            theme,
+            "摇动查找光标",
+            Some("快速来回晃动鼠标，在本机显示光环和拖尾"),
+            |ui| {
+                if ui_mac::oink_switch(ui, theme, &mut self.cfg.shake_to_find) {
+                    self.mark_dirty();
+                }
+            },
+        );
+    }
+
     #[cfg(windows)]
     fn render_windows_prefs(
         &mut self,
@@ -1297,6 +1313,20 @@ impl MyLinkDesktopApp {
         _snap: &backend::StatusSnapshot,
     ) {
         ui_mac::oink_card(ui, theme, Some("键盘与鼠标"), |ui| {
+            ui_mac::oink_row(
+                ui,
+                theme,
+                "Mac 功能键",
+                Some("F1 / F2 调亮度，F7–F12 控制播放与音量"),
+                |ui| {
+                    if ui_mac::oink_switch(ui, theme, &mut self.cfg.mac_function_row) {
+                        self.mark_dirty();
+                    }
+                },
+            );
+            ui_mac::oink_divider(ui, theme);
+            self.render_locator(ui, theme);
+            ui_mac::oink_divider(ui, theme);
             ui_mac::oink_row(
                 ui,
                 theme,
@@ -1623,6 +1653,9 @@ impl MyLinkDesktopApp {
         let mut next = self.cfg.clone();
 
         ui_mac::oink_card(ui, theme, Some("键盘与鼠标"), |ui| {
+            self.render_locator(ui, theme);
+            next.shake_to_find = self.cfg.shake_to_find;
+            ui_mac::oink_divider(ui, theme);
             ui_mac::oink_row(
                 ui,
                 theme,
