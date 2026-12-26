@@ -39,8 +39,6 @@ enum TopPage {
 enum TrayAction {
     ShowWindow,
     TogglePrimaryAction,
-    #[cfg(windows)]
-    ToggleFocus,
     Quit,
 }
 
@@ -118,10 +116,12 @@ impl TrayState {
                         {
                             if snap.running {
                                 controller.set_paused(!snap.paused);
+                                ctx_menu.request_repaint();
                             } else {
                                 let _ = tx_menu.send(TrayAction::TogglePrimaryAction);
                                 win32_show_window(win_hwnd);
                                 wake_window(&ctx_menu);
+                                ctx_menu.request_repaint();
                             }
                         }
                         #[cfg(target_os = "macos")]
@@ -132,8 +132,8 @@ impl TrayState {
                                 let _ = tx_menu.send(TrayAction::TogglePrimaryAction);
                                 wake_window(&ctx_menu);
                             }
+                            ctx_menu.request_repaint();
                         }
-                        ctx_menu.request_repaint();
                     } else if ev.id == quit_id {
                         quitting.store(true, Ordering::Release);
                         controller.stop();
@@ -153,7 +153,6 @@ impl TrayState {
                         #[cfg(windows)]
                         if ev.id == focus_id {
                             controller.toggle_focus();
-                            let _ = tx_menu.send(TrayAction::ToggleFocus);
                             ctx_menu.request_repaint();
                         }
                     }
@@ -292,6 +291,7 @@ struct MyLinkDesktopApp {
     ui_notice: Option<(String, Instant)>,
     ui_error: Option<String>,
     quitting: Arc<AtomicBool>,
+    pending_hide_frames: u8,
     hidden_to_tray: bool,
     dirty_config: bool,
     last_save: Instant,
@@ -310,7 +310,14 @@ impl MyLinkDesktopApp {
         let theme = MacTheme::for_mode(cfg.dark_mode);
         theme.apply_egui_visuals(&cc.egui_ctx);
 
-        let controller = Arc::new(ServiceController::new(cfg.clipboard_sync)?);
+        let controller = Arc::new(ServiceController::new(
+            cfg.clipboard_sync,
+            #[cfg(windows)]
+            {
+                let ctx = cc.egui_ctx.clone();
+                move || ctx.request_repaint()
+            },
+        )?);
         let quitting = Arc::new(AtomicBool::new(false));
         #[cfg(windows)]
         let win_hwnd: isize = {
@@ -354,6 +361,7 @@ impl MyLinkDesktopApp {
             ui_notice: None,
             ui_error: None,
             quitting,
+            pending_hide_frames: 0,
             hidden_to_tray: false,
             dirty_config: false,
             last_save: Instant::now(),
@@ -361,15 +369,17 @@ impl MyLinkDesktopApp {
 
         #[cfg(windows)]
         {
-            if app.cfg.host_auto_start && app.cfg.pin.trim().len() >= 6 {
+            // Resume a running host after an update without changing its startup preference.
+            let connect_once = std::env::args_os()
+                .skip(1)
+                .any(|arg| arg == "--connect-once");
+            if (app.cfg.host_auto_start || connect_once) && app.cfg.pin.trim().len() >= 6 {
                 if let Err(e) = app.controller.start(app.cfg.clone()) {
                     app.ui_error = Some(format!("{e:#}"));
                 }
             }
             if app.cfg.start_minimized && app.tray.is_some() {
-                app.hidden_to_tray = true;
-                cc.egui_ctx
-                    .send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                app.pending_hide_frames = 2;
             }
         }
         #[cfg(target_os = "macos")]
@@ -409,6 +419,13 @@ impl MyLinkDesktopApp {
         }
     }
 
+    fn begin_hide_to_tray(&mut self, ctx: &egui::Context) {
+        self.flush_save(true);
+        self.pending_hide_frames = 0;
+        self.hidden_to_tray = true;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+    }
+
     fn request_quit(&mut self, ctx: &egui::Context) {
         self.flush_save(true);
         self.controller.stop();
@@ -428,6 +445,7 @@ impl MyLinkDesktopApp {
         for act in actions {
             match act {
                 TrayAction::ShowWindow => {
+                    self.pending_hide_frames = 0;
                     self.hidden_to_tray = false;
                     wake_window(ctx);
                 }
@@ -436,13 +454,12 @@ impl MyLinkDesktopApp {
                         self.ui_error = None;
                         if let Err(e) = self.controller.start(self.cfg.clone()) {
                             self.ui_error = Some(format!("{e:#}"));
+                            self.pending_hide_frames = 0;
                             self.hidden_to_tray = false;
                             wake_window(ctx);
                         }
                     }
                 }
-                #[cfg(windows)]
-                TrayAction::ToggleFocus => {}
                 TrayAction::Quit => {
                     self.request_quit(ctx);
                 }
@@ -466,15 +483,13 @@ impl eframe::App for MyLinkDesktopApp {
         }
     }
 
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.handle_tray_events(ctx);
 
         if ctx.input(|i| i.viewport().close_requested()) {
             if !self.quitting.load(Ordering::Acquire) && self.tray.is_some() {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
-                self.hidden_to_tray = true;
-                self.flush_save(true);
+                self.begin_hide_to_tray(ctx);
                 return;
             }
             self.flush_save(true);
@@ -486,6 +501,17 @@ impl eframe::App for MyLinkDesktopApp {
         if self.quitting.load(Ordering::Acquire) {
             self.destroy_tray();
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
+        }
+
+        if self.pending_hide_frames > 0 {
+            self.pending_hide_frames -= 1;
+            if self.pending_hide_frames == 0 {
+                self.begin_hide_to_tray(ctx);
+            } else {
+                // eframe shows the native window after the first frame.
+                ctx.request_repaint();
+            }
             return;
         }
 
@@ -534,11 +560,23 @@ impl eframe::App for MyLinkDesktopApp {
             tray.sync_status(snap.connected, &tooltip, primary_label);
         }
 
+        #[cfg(not(windows))]
         if self.hidden_to_tray {
             ctx.request_repaint_after(Duration::from_secs(2));
+        }
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        if self.hidden_to_tray
+            || self.pending_hide_frames > 0
+            || self.quitting.load(Ordering::Acquire)
+        {
             return;
         }
 
+        let ctx = &ui.ctx().clone();
+        let theme = MacTheme::for_mode(self.cfg.dark_mode);
+        let snap = self.controller.snapshot();
         ctx.request_repaint_after(Duration::from_millis(if snap.connected {
             500
         } else {
@@ -546,14 +584,14 @@ impl eframe::App for MyLinkDesktopApp {
         }));
 
         // Clean single-line top navigation bar
-        egui::TopBottomPanel::top("oink_topbar")
+        egui::Panel::top("oink_topbar")
             .frame(
                 egui::Frame::NONE
                     .fill(theme.canvas_bg)
                     .inner_margin(egui::Margin::symmetric(20, 14)),
             )
             .show_separator_line(false)
-            .show(ctx, |ui| {
+            .show(ui, |ui| {
                 self.render_topbar(ui, ctx, &theme);
             });
 
@@ -569,7 +607,7 @@ impl eframe::App for MyLinkDesktopApp {
                         bottom: 18,
                     }),
             )
-            .show(ctx, |ui| {
+            .show(ui, |ui| {
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
@@ -694,8 +732,7 @@ impl MyLinkDesktopApp {
                     })
                     .clicked()
                     {
-                        self.hidden_to_tray = true;
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                        self.begin_hide_to_tray(ctx);
                     }
                 }
 
@@ -1583,8 +1620,8 @@ fn system_font_is_shared_across_ui_scales() {
     install_cjk_fonts(&ctx);
     for scale in [1.0, 2.0, 1.5] {
         ctx.set_pixels_per_point(scale);
-        let _ = ctx.run(egui::RawInput::default(), |ctx| {
-            ctx.fonts(|fonts| {
+        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+            ui.ctx().fonts_mut(|fonts| {
                 let id = egui::FontId::proportional(15.);
                 assert!("连接偏好".chars().all(|ch| fonts.has_glyph(&id, ch)));
             });

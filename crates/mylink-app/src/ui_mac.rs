@@ -161,12 +161,12 @@ impl MacTheme {
 
         ctx.set_visuals(visuals);
 
-        let mut style = (*ctx.style()).clone();
+        let mut style = (*ctx.global_style()).clone();
         style.spacing.item_spacing = Vec2::new(8.0, 6.0);
         style.spacing.button_padding = Vec2::new(12.0, 6.0);
         style.spacing.slider_width = 152.0;
         style.spacing.interact_size.y = 28.0;
-        ctx.set_style(style);
+        ctx.set_global_style(style);
     }
 }
 
@@ -460,7 +460,7 @@ pub fn oink_segmented<T: Copy + PartialEq>(
         let seg_rect = Rect::from_min_size(Pos2::new(x, track_rect.top() + 3.0), Vec2::new(w, 26.0));
         let seg_resp = ui.interact(
             seg_rect,
-            ui.id().with(("oink_seg", idx, *label)),
+            ui.scope_id().with(("oink_seg", idx, *label)),
             Sense::click(),
         );
         let is_selected = *current == *val;

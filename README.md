@@ -17,10 +17,18 @@ cargo build --locked --release --bin mylink-app
 
 ### 2. Windows 主控端桌面应用
 
+[下载 Windows x64 安装包](https://github.com/CatCatchFish/MyLink/raw/refs/heads/windows-downloads/MyLink-Setup-x64.exe) · [查看 SHA-256 校验值](https://github.com/CatCatchFish/MyLink/blob/windows-downloads/SHA256SUMS.txt)
+
+升级时先从托盘退出 MyLink，再运行安装程序。默认安装到当前用户的 `%LOCALAPPDATA%\Programs\MyLink`，保留配对信息和屏幕布局。安装包未进行代码签名。
+
+也可以从源码运行：
+
 ```powershell
 cargo build --locked --release --bin mylink-app
 .\target\release\mylink-app.exe
 ```
+
+打包时先运行 `cargo build --locked --release --bin mylink-app --bin mylink`，再用 Inno Setup 6 编译 `scripts\MyLink.iss`，得到 `target\installer\MyLink-Setup-x64.exe`。
 
 - **macOS 系统设置风格界面**：左侧导航栏 + 分组卡片，支持浅色 / 深色主题切换。
 - **双向剪切板共享**：Windows 与 macOS 之间自动通过 TLS 1.3 加密通道同步复制的文本内容（支持一键开关，内置 SHA-256 防回环）。

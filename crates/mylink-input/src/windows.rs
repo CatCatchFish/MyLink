@@ -61,6 +61,7 @@ struct HookState {
     mode: CaptureMode,
     park: Point,
     parking: crate::park::Parking,
+    returning: crate::park::ReturnGuard,
     cover_hwnd: HWND,
     pending_cmd: Arc<std::sync::Mutex<Option<ModeCmd>>>,
     /// True between queuing a mode transition and completing the tagged warp;
@@ -282,6 +283,7 @@ fn run_hook_thread(
             mode: CaptureMode::Local,
             park,
             parking: Default::default(),
+            returning: Default::default(),
             cover_hwnd,
             pending_cmd,
             transition_fenced,
@@ -374,6 +376,7 @@ fn apply_pending_mode() {
 
         match cmd.mode {
             CaptureMode::Remote => {
+                state.returning = Default::default();
                 // Position the transparent cover window over the park point, then warp
                 // with a TAGGED SendInput so our own hook ignores the warp delta 100%!
                 let px = state.park.x.round() as i32;
@@ -404,13 +407,23 @@ fn apply_pending_mode() {
             }
             CaptureMode::Local => {
                 state.parking = Default::default();
-                state.mode = CaptureMode::Local;
+                state.returning = Default::default();
                 inject_menu_mask();
                 if let Some(target) = cmd.warp_to {
                     let tx = target.x.round() as i32;
                     let ty = target.y.round() as i32;
-                    warp_cursor_tagged(tx, ty);
+                    // SendInput can be queued behind hardware moves. Position
+                    // synchronously while the center cover is still in place.
+                    if !restore_cursor(tx, ty) {
+                        tracing::warn!("Windows cursor return position could not be verified");
+                    }
+                    state.returning.begin(
+                        state.park,
+                        Point::new(tx as f64, ty as f64),
+                        std::time::Instant::now(),
+                    );
                 }
+                state.mode = CaptureMode::Local;
                 unsafe {
                     let _ = ShowWindow(state.cover_hwnd, SW_HIDE);
                 }
@@ -419,6 +432,21 @@ fn apply_pending_mode() {
             }
         }
     });
+}
+
+fn restore_cursor(x: i32, y: i32) -> bool {
+    let at_target = || {
+        let mut pos = POINT::default();
+        unsafe { GetCursorPos(&mut pos) }.is_ok() && pos.x == x && pos.y == y
+    };
+    let _ = unsafe { SetCursorPos(x, y) };
+    if at_target() {
+        return true;
+    }
+    // A clipped desktop or a competing move can prevent exact placement.
+    // Retry once, but never trap the user behind a hidden cursor.
+    warp_cursor_tagged(x, y);
+    at_target()
 }
 
 /// Moves the Windows cursor to virtual-desktop physical pixel `(x, y)` using `SendInput`
@@ -578,6 +606,9 @@ unsafe extern "system" fn low_level_mouse_proc(
                 } else {
                     pt
                 };
+                if state.mode == CaptureMode::Local && state.returning.stale(cur, pt) {
+                    return true;
+                }
                 // A hardware sample can have been generated on the opposite
                 // side of the tagged park warp from the GetCursorPos reading.
                 let base = state.parking.sample_origin(cur, pt);

@@ -89,6 +89,7 @@ pub fn detect_local_ipv4s() -> Vec<String> {
 
 #[cfg(windows)]
 pub struct ServiceController {
+    notify_tray: Arc<dyn Fn() + Send + Sync>,
     runtime: tokio::runtime::Runtime,
     status: Arc<Mutex<StatusSnapshot>>,
     router: Arc<Mutex<Option<Arc<Mutex<mylink_router::HostRouter>>>>>,
@@ -98,7 +99,10 @@ pub struct ServiceController {
 
 #[cfg(windows)]
 impl ServiceController {
-    pub fn new(clipboard_sync: bool) -> anyhow::Result<Self> {
+    pub fn new(
+        clipboard_sync: bool,
+        notify_tray: impl Fn() + Send + Sync + 'static,
+    ) -> anyhow::Result<Self> {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
@@ -114,6 +118,7 @@ impl ServiceController {
             ..Default::default()
         };
         Ok(Self {
+            notify_tray: Arc::new(notify_tray),
             runtime,
             status: Arc::new(Mutex::new(status)),
             router: Arc::new(Mutex::new(None)),
@@ -216,6 +221,8 @@ impl ServiceController {
         self.clipboard_enabled
             .store(cfg.clipboard_sync, Ordering::Release);
 
+        // The Windows tray has no refresh timer. Wake it only on status transitions.
+        let notify_tray = self.notify_tray.clone();
         let status = self.status.clone();
         let router_slot = self.router.clone();
         let clipboard_enabled = self.clipboard_enabled.clone();
@@ -278,7 +285,9 @@ impl ServiceController {
                     st.listen_port = None;
                     st.last_error = Some(format!("Windows 键鼠钩子启动失败: {e:#}"));
                     st.status_text = "启动失败".into();
+                    drop(st);
                     *router_slot.lock().unwrap() = None;
+                    notify_tray();
                     return;
                 }
             };
@@ -297,6 +306,7 @@ impl ServiceController {
                             st.connected = false;
                             st.status_text = "正在通过 mDNS 发现局域网 Mac...".into();
                         }
+                        notify_tray();
                         let found = tokio::select! {
                             _ = &mut stop_rx => break,
                             res = mylink_net::discover_receiver(Duration::from_secs(5)) => res,
@@ -309,6 +319,7 @@ impl ServiceController {
                                     st.status_text = "未发现 Mac，2 秒后重试...".into();
                                     st.last_error = Some(format!("{e}"));
                                 }
+                                notify_tray();
                                 tokio::select! {
                                     _ = &mut stop_rx => break,
                                     _ = tokio::time::sleep(Duration::from_secs(2)) => continue,
@@ -324,6 +335,7 @@ impl ServiceController {
                     st.peer_addr = target_addr.to_string();
                     st.status_text = format!("正在连接 {target_addr}...");
                 }
+                notify_tray();
                 let ch_res = tokio::select! {
                     _ = &mut stop_rx => break,
                     res = mylink_net::connect_to_addresses(&addresses, &pin) => res,
@@ -341,6 +353,7 @@ impl ServiceController {
                             }
                             st.last_error = Some(reason);
                         }
+                        notify_tray();
                         tokio::select! {
                             _ = &mut stop_rx => break,
                             _ = tokio::time::sleep(Duration::from_secs(2)) => continue,
@@ -361,6 +374,7 @@ impl ServiceController {
                     st.status_text = format!("已连接 {}", channel.peer_name);
                 }
 
+                notify_tray();
                 queue.reset(false);
                 router.lock().unwrap().on_peer_connected(mac_geom);
 
@@ -416,6 +430,7 @@ impl ServiceController {
                     }
                     st.status_text = "连接已断开，2 秒后自动重连...".into();
                 }
+                notify_tray();
                 tokio::select! {
                     _ = &mut stop_rx => break,
                     _ = tokio::time::sleep(Duration::from_secs(2)) => {}

@@ -23,7 +23,7 @@ tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 memmap2 = "0.9"
-eframe = { version = "0.31.1", default-features = false, features = ["glow", "default_fonts"] }
+eframe = { version = "0.38.1", default-features = false, features = ["glow", "default_fonts", "clipboard"] }
 tray-icon = "0.20.1"
 
 [target.'cfg(windows)'.dependencies]
