@@ -60,6 +60,7 @@ struct HookState {
     callback: CaptureCallback,
     mode: CaptureMode,
     park: Point,
+    parking: crate::park::Parking,
     cover_hwnd: HWND,
     pending_cmd: Arc<std::sync::Mutex<Option<ModeCmd>>>,
     /// True between queuing a mode transition and completing the tagged warp;
@@ -280,6 +281,7 @@ fn run_hook_thread(
             callback,
             mode: CaptureMode::Local,
             park,
+            parking: Default::default(),
             cover_hwnd,
             pending_cmd,
             transition_fenced,
@@ -387,12 +389,21 @@ fn apply_pending_mode() {
                         SWP_NOACTIVATE | SWP_SHOWWINDOW,
                     );
                 }
+                let mut before = POINT::default();
+                if unsafe { GetCursorPos(&mut before) }.is_ok() {
+                    state.parking.begin(
+                        Point::new(before.x as f64, before.y as f64),
+                        Point::new(px as f64, py as f64),
+                        std::time::Instant::now(),
+                    );
+                }
                 warp_cursor_tagged(px, py);
                 state.mode = CaptureMode::Remote;
                 state.transition_fenced.store(false, Ordering::Release);
                 debug!("Windows capture -> Remote (parked & hidden at {px},{py})");
             }
             CaptureMode::Local => {
+                state.parking = Default::default();
                 state.mode = CaptureMode::Local;
                 inject_menu_mask();
                 if let Some(target) = cmd.warp_to {
@@ -567,8 +578,11 @@ unsafe extern "system" fn low_level_mouse_proc(
                 } else {
                     pt
                 };
-                let dx = pt.x - cur.x;
-                let dy = pt.y - cur.y;
+                // A hardware sample can have been generated on the opposite
+                // side of the tagged park warp from the GetCursorPos reading.
+                let base = state.parking.sample_origin(cur, pt);
+                let dx = pt.x - base.x;
+                let dy = pt.y - base.y;
                 if dx == 0.0 && dy == 0.0 {
                     return state.mode == CaptureMode::Remote;
                 }

@@ -505,6 +505,51 @@ mod tests {
         measure_motion(16, None).await;
     }
 
+    #[tokio::test]
+    async fn coalesced_swipe_over_tls_starts_at_the_visible_edge() {
+        let (client, server) = pair().await;
+        let tx = InputQueue::default();
+        let rx = InputQueue::with_move_bucket(Duration::ZERO, 12);
+        let (_stop, stopped) = tokio::sync::oneshot::channel();
+        let (events, mut output) = mpsc::unbounded_channel();
+        let worker = crate::motion::Motion::new(None).run(&rx, stopped, |msg| {
+            events.send(msg).unwrap();
+        });
+        let enter = FocusEnter { epoch: 1, x: 1439., y: 450. };
+        tx.push(enter.clone()).unwrap();
+        for i in 1..=12 {
+            tx.push(PointerMove {
+                epoch: 1,
+                x: 1439. - 60. * i as f64,
+                y: 450.,
+                dx: -60.,
+                dy: 0.,
+            }).unwrap();
+        }
+        let check = async {
+            assert_eq!(output.recv().await.unwrap(), enter);
+            let mut last = 1439.;
+            while last > 719. {
+                let PointerMove { x, dx, .. } = output.recv().await.unwrap() else {
+                    panic!("unexpected input");
+                };
+                if last == 1439. {
+                    assert!((1423.0..1439.0).contains(&x));
+                }
+                assert!(x < last && x >= 719.);
+                assert!((x - last - dx).abs() < 1e-6);
+                last = x;
+            }
+        };
+        tokio::select! {
+            e = host(client, &tx, Duration::from_millis(16), unused_clip(), |_| {}, |_| {}) => panic!("{e:?}"),
+            e = receiver(server, &rx, LIVENESS, unused_clip(), |_| {}) => panic!("{e:?}"),
+            _ = worker => panic!("injection worker stopped"),
+            _ = check => (),
+            _ = tokio::time::sleep(Duration::from_secs(2)) => panic!("swipe stalled"),
+        }
+    }
+
     async fn measure_motion(batch_ms: u64, smooth: Option<u64>) {
         let (client, server) = pair().await;
         let tx = InputQueue::default();

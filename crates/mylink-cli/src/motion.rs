@@ -8,6 +8,8 @@ use tokio::time::{Duration, Instant};
 const FRAME: Duration = Duration::from_micros(8333);
 // One full refresh on a 60 Hz display, independent of interpolation speed.
 const EDGE_FRAME: Duration = Duration::from_millis(17);
+const ENTRY_STEP: f64 = 12.;
+const LARGE_ENTRY: f64 = 64.;
 const SCROLL_FRAME: Duration = Duration::from_millis(16);
 
 fn snap_span(target_ms: f64) -> Duration {
@@ -34,6 +36,7 @@ struct MovePlan {
     next_tick: Instant,
     frame_idx: u32,
     emitted_delta: Point,
+    start_fraction: f64,
 }
 
 impl MovePlan {
@@ -135,12 +138,18 @@ enum Pending {
     Leave { epoch: u64, at: Instant },
 }
 
+struct Entry {
+    origin: Point,
+    until: Instant,
+    revealed: bool,
+}
+
 pub struct Motion {
     cursor: Point,
     last_packet: Option<Instant>,
     last_emit: Option<Instant>,
     avg_gap_ms: Option<f64>,
-    entry_until: Option<Instant>,
+    entry: Option<Entry>,
     fixed_ms: Option<u64>,
     pending: Option<Pending>,
 }
@@ -152,7 +161,7 @@ impl Motion {
             last_packet: None,
             last_emit: None,
             avg_gap_ms: None,
-            entry_until: None,
+            entry: None,
             fixed_ms,
             pending: None,
         }
@@ -218,9 +227,12 @@ impl Motion {
                 self.last_packet = Some(now);
                 self.last_emit = Some(now);
                 self.avg_gap_ms = None;
-                // Enter and the first coalesced move often arrive in one TLS
-                // write. Give the actual edge one display frame before moving.
-                self.entry_until = Some(now + EDGE_FRAME);
+                // The first motion may already be coalesced into the same TLS write.
+                self.entry = Some(Entry {
+                    origin: self.cursor,
+                    until: now + EDGE_FRAME,
+                    revealed: false,
+                });
                 emit(msg);
             }
             FocusLeave { epoch } => {
@@ -231,7 +243,7 @@ impl Motion {
                 // Hiding immediately after the final CGEventPost can make the
                 // last visible position several samples short of the edge.
                 let hide_at = self.last_emit.map(|t| t + EDGE_FRAME);
-                self.entry_until = None;
+                self.entry = None;
                 self.pending = None;
                 self.last_packet = None;
                 self.last_emit = None;
@@ -309,7 +321,7 @@ impl Motion {
                     .abs()
                     .max((final_pos.y - self.cursor.y).abs());
 
-                let span = if self.fixed_ms == Some(0) || (n == 1 && max_axis <= 2.0) {
+                let mut span = if self.fixed_ms == Some(0) || (n == 1 && max_axis <= 2.0) {
                     Duration::ZERO
                 } else if idle_start {
                     if n <= 1 {
@@ -324,7 +336,7 @@ impl Motion {
                     if n == 1 && g_ms < 24.0 {
                         // Split sustained ~60 Hz input into two display steps.
                         // First half now, second in 8 ms, before the next packet.
-                        if g_ms >= 13.0 && self.entry_until.is_none_or(|t| now > t) {
+                        if g_ms >= 13.0 && self.entry.as_ref().is_none_or(|e| now > e.until) {
                             FRAME * 2
                         } else {
                             Duration::ZERO
@@ -337,7 +349,32 @@ impl Motion {
                     }
                 };
 
-                let effective_start = self.entry_until.unwrap_or(now).max(now);
+                // At the right/bottom edge only the cursor hotspot may be on
+                // screen. Show a short step along the actual path before playing
+                // a large first packet, even when movement smoothing is off.
+                let mut start_fraction = 0.;
+                let mut effective_start = now;
+                if let Some(entry) = &mut self.entry {
+                    let travelled = (self.cursor.x - entry.origin.x)
+                        .hypot(self.cursor.y - entry.origin.y);
+                    if !entry.revealed && travelled < ENTRY_STEP && cum_len >= LARGE_ENTRY {
+                        start_fraction = ENTRY_STEP / cum_len;
+                        entry.revealed = true;
+                        entry.until = now + EDGE_FRAME;
+                    }
+                    effective_start = entry.until.max(now);
+                    // A retarget during the first frame must not bypass the
+                    // approach, nor extend the hold on every incoming packet.
+                    if entry.revealed {
+                        if now >= entry.until + FRAME * 2 {
+                            self.entry = None;
+                        } else if cum_len >= LARGE_ENTRY - ENTRY_STEP {
+                            span = span.max(FRAME * 4);
+                        }
+                    } else if travelled >= ENTRY_STEP {
+                        self.entry = None;
+                    }
+                }
                 if span.is_zero() && effective_start <= now {
                     let total = waypoints.last().unwrap().cum_delta;
                     self.cursor = final_pos;
@@ -379,7 +416,7 @@ impl Motion {
                         (start, now, 1, span)
                     };
 
-                self.pending = Some(Pending::Move(MovePlan {
+                let mut plan = MovePlan {
                     epoch,
                     start_pos: self.cursor,
                     waypoints,
@@ -389,7 +426,22 @@ impl Motion {
                     next_tick,
                     frame_idx,
                     emitted_delta: Point::default(),
-                }));
+                    start_fraction,
+                };
+                if start_fraction > 0. {
+                    let (pos, delta) = plan.sample(start_fraction);
+                    plan.emitted_delta = delta;
+                    self.cursor = pos;
+                    self.last_emit = Some(now);
+                    emit(PointerMove {
+                        epoch,
+                        x: pos.x,
+                        y: pos.y,
+                        dx: delta.x,
+                        dy: delta.y,
+                    });
+                }
+                self.pending = Some(Pending::Move(plan));
                 self.tick(now, emit);
             }
             Scroll {
@@ -458,7 +510,8 @@ impl Motion {
                     let u = (elapsed / plan.duration.as_secs_f64()).clamp(0.0, 1.0);
                     (u, u >= 0.999)
                 };
-                let (pos, cum_d) = plan.sample(if done { 1.0 } else { u });
+                let progress = plan.start_fraction + (1. - plan.start_fraction) * u;
+                let (pos, cum_d) = plan.sample(if done { 1.0 } else { progress });
                 let dx = cum_d.x - plan.emitted_delta.x;
                 let dy = cum_d.y - plan.emitted_delta.y;
                 plan.emitted_delta = cum_d;
@@ -773,11 +826,12 @@ mod tests {
         };
         motion.input(start.clone(), t, |e| events.push(e));
         motion.input(movement(800., -639.), t, |e| events.push(e));
-        assert_eq!(events, vec![start]);
+        assert_eq!(events[0], start);
+        assert_eq!(motion.cursor.x, 1427.);
         motion.tick(t + FRAME, |e| events.push(e));
-        assert_eq!(events.len(), 1);
+        assert_eq!(events.len(), 2);
         motion.tick(t + EDGE_FRAME, |e| events.push(e));
-        assert!(motion.cursor.x < 1439.);
+        assert!(motion.cursor.x < 1427.);
         motion.input(movement(1439., 639.), t + Duration::from_millis(50), |e| {
             events.push(e)
         });
@@ -817,6 +871,90 @@ mod tests {
             assert_eq!(m.deadline(), None);
         }
         assert_eq!(total, 2000.);
+    }
+
+    #[test]
+    fn fast_entry_shows_a_near_edge_step_before_crossing_half_a_display() {
+        for smooth in [None, Some(0), Some(64)] {
+            for (x, y, dx, dy) in [
+                (1439., 450., -720., 80.),
+                (0., 450., 720., -80.),
+                (400., -900., 0., 450.),
+                (400., -1., 0., -450.),
+            ] {
+                for gap in [0, 16, 19, 80, 200] {
+                    let t = Instant::now();
+                    let mut m = Motion::new(smooth);
+                    m.input(FocusEnter { epoch: 1, x, y }, t, |_| {});
+                    let mut moves = Vec::new();
+                    let first = t + Duration::from_millis(gap);
+                    m.input(
+                        PointerMove {
+                            epoch: 1,
+                            x: x + dx,
+                            y: y + dy,
+                            dx,
+                            dy,
+                        },
+                        first,
+                        |e| moves.push(e),
+                    );
+                    m.tick(first + Duration::from_millis(16), |e| moves.push(e));
+                    let distance = (m.cursor.x - x).hypot(m.cursor.y - y);
+                    assert!(
+                        (8.0..=16.0).contains(&distance),
+                        "gap={gap} first visible step={distance}"
+                    );
+                    while let Some(next) = m.deadline() {
+                        m.tick(next, |e| moves.push(e));
+                    }
+                    assert!(moves.len() >= 4);
+                    assert_eq!(m.cursor, Point::new(x + dx, y + dy));
+                    let mut sum = Point::default();
+                    for msg in moves {
+                        if let PointerMove { dx, dy, .. } = msg {
+                            sum.x += dx;
+                            sum.y += dy;
+                        }
+                    }
+                    assert!((sum.x - dx).abs() < 1e-6 && (sum.y - dy).abs() < 1e-6);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn new_packets_do_not_restart_entry_or_lose_a_click() {
+        let t = Instant::now();
+        let mut m = Motion::new(None);
+        let mut out = Vec::new();
+        m.input(enter(), t, |_| {});
+        for (ms, x, dx) in [(0, 500., 500.), (5, 610., 110.), (16, 750., 140.)] {
+            m.input(movement(x, dx), t + Duration::from_millis(ms), |e| {
+                out.push(e)
+            });
+            assert_eq!(m.cursor.x, ENTRY_STEP);
+            assert_eq!(m.deadline(), Some(t + EDGE_FRAME));
+        }
+        m.tick(t + EDGE_FRAME, |e| out.push(e));
+        assert!(m.cursor.x > ENTRY_STEP && m.cursor.x < 300.);
+        let click = Button {
+            epoch: 1,
+            button: mylink_core::MouseButton::Left,
+            pressed: true,
+        };
+        m.input(click.clone(), t + EDGE_FRAME, |e| out.push(e));
+        assert_eq!(out.last(), Some(&click));
+        assert_eq!(m.cursor.x, 750.);
+        let dx: f64 = out
+            .iter()
+            .map(|e| match e {
+                PointerMove { dx, .. } => *dx,
+                _ => 0.,
+            })
+            .sum();
+        assert!((dx - 750.).abs() < 1e-6);
+        assert!(m.deadline().is_none());
     }
 
     #[test]

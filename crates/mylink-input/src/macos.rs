@@ -300,8 +300,10 @@ impl MacInjector {
         if status != 0 {
             warn!("Cursor entry warp failed ({status}), using mouse event");
         }
-        self.show_cursor();
+        // Queue the absolute entry event while still hidden. If the warp
+        // failed, showing first can expose the last local cursor position.
         self.move_pointer(x, y, 0.0, 0.0);
+        self.show_cursor();
     }
 
     pub fn focus_leave(&mut self, hide_cursor: bool) {

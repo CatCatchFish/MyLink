@@ -3,6 +3,9 @@
 
 pub mod keymap;
 
+#[cfg(any(windows, test))]
+mod park;
+
 #[cfg(windows)]
 pub mod windows;
 
