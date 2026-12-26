@@ -133,7 +133,7 @@ async fn send_input(
                 .await
                 .context("host write stalled")??;
         } else {
-            // Pace every write, including discrete events. While waiting, the queue
+            // Pace ordinary input. Focus transitions interrupt the wait. While waiting, the queue
             // coalesces adjacent motion but preserves clicks, keys and focus changes.
             frames.clear();
             frames.push(msg);
@@ -151,7 +151,10 @@ async fn send_input(
             let now = Instant::now();
             let next = pacer.sent(now, batch);
             release_due = Some(now + batch);
-            tokio::time::sleep_until(next).await;
+            tokio::select! {
+                _ = tokio::time::sleep_until(next) => {}
+                _ = queue.wait_for_focus() => pacer = Pacer::default(),
+            }
         }
     }
 }
@@ -493,12 +496,22 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[ignore = "real-time TLS and pointer scheduling test"]
     async fn smooth_over_batched_tls() {
+        measure_motion(80, Some(64)).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "real-time desktop pacing over TLS"]
+    async fn desktop_motion_over_tls() {
+        measure_motion(16, None).await;
+    }
+
+    async fn measure_motion(batch_ms: u64, smooth: Option<u64>) {
         let (client, server) = pair().await;
         let tx = InputQueue::default();
         let rx = InputQueue::default();
         let (stop, stopped) = tokio::sync::oneshot::channel();
         let (events, mut output) = tokio::sync::mpsc::unbounded_channel();
-        let worker = crate::motion::Motion::new(Some(64)).run(&rx, stopped, |msg| {
+        let worker = crate::motion::Motion::new(smooth).run(&rx, stopped, |msg| {
             events.send((Instant::now(), msg)).unwrap();
         });
         let exercise = async {
@@ -537,7 +550,7 @@ mod tests {
             let elapsed = times.last().unwrap().duration_since(times[0]).as_secs_f64();
             let rate = (times.len() - 1) as f64 / elapsed;
             eprintln!(
-                "{} output events in {elapsed:.2}s, {rate:.1} Hz",
+                "batch={batch_ms}ms, {} output events in {elapsed:.2}s, {rate:.1} Hz",
                 times.len()
             );
             assert!(rate > 40.);
@@ -550,7 +563,7 @@ mod tests {
             tokio::join!(worker, exercise);
         };
         tokio::select! {
-            e=host(client,&tx,Duration::from_millis(80),unused_clip(),|_|{},|_|{})=>panic!("{e:?}"),
+            e=host(client,&tx,Duration::from_millis(batch_ms),unused_clip(),|_|{},|_|{})=>panic!("{e:?}"),
             e=receiver(server,&rx,LIVENESS,unused_clip(),|_|{})=>panic!("{e:?}"),
             _=run=>(),
             _=tokio::time::sleep(Duration::from_secs(12))=>panic!("stalled"),

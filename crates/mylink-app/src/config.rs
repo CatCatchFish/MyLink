@@ -35,6 +35,8 @@ pub struct AppConfig {
     pub scroll_speed: f64,
     pub edge_resistance_px: f64,
     pub batch_ms: u64,
+    #[serde(default)]
+    pub batch_version: u8,
     pub host_auto_start: bool,
     pub start_minimized: bool,
 
@@ -62,7 +64,8 @@ impl Default for AppConfig {
             pointer_speed: 1.0,
             scroll_speed: 1.0,
             edge_resistance_px: 2.0,
-            batch_ms: 80,
+            batch_ms: 16,
+            batch_version: 1,
             host_auto_start: false,
             start_minimized: false,
 
@@ -120,7 +123,18 @@ impl AppConfig {
         let Ok(text) = std::fs::read_to_string(&path) else {
             return Self::default();
         };
-        let mut cfg: Self = serde_json::from_str(&text).unwrap_or_default();
+        Self::parse(&text)
+    }
+
+    fn parse(text: &str) -> Self {
+        let mut cfg: Self = serde_json::from_str(text).unwrap_or_default();
+        // Old builds always serialized the 80 ms default, even if untouched.
+        if cfg.batch_version == 0 {
+            if cfg.batch_ms == 80 {
+                cfg.batch_ms = 16;
+            }
+            cfg.batch_version = 1;
+        }
         cfg.sanitize();
         cfg
     }
@@ -176,4 +190,17 @@ impl AppConfig {
             edge_offset: self.edge_offset,
         }
     }
+}
+
+#[test]
+fn migrate_old_batch_default_once() {
+    assert_eq!(AppConfig::default().batch_ms, 16);
+    let mut cfg = AppConfig::parse(r#"{"batch_ms":80}"#);
+    assert_eq!(cfg.batch_ms, 16);
+    assert_eq!(AppConfig::parse(r#"{"batch_ms":32}"#).batch_ms, 32);
+    cfg.batch_ms = 80;
+    assert_eq!(
+        AppConfig::parse(&serde_json::to_string(&cfg).unwrap()).batch_ms,
+        80
+    );
 }

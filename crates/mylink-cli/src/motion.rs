@@ -6,6 +6,8 @@ use tokio::time::{Duration, Instant};
 
 /// 120 Hz output cadence (exact 2x of 60 Hz displays and 1x of 120 Hz ProMotion).
 const FRAME: Duration = Duration::from_micros(8333);
+// One full refresh on a 60 Hz display, independent of interpolation speed.
+const EDGE_FRAME: Duration = Duration::from_millis(17);
 const SCROLL_FRAME: Duration = Duration::from_millis(16);
 
 fn snap_span(target_ms: f64) -> Duration {
@@ -130,6 +132,7 @@ struct ScrollPlan {
 enum Pending {
     Move(MovePlan),
     Scroll(ScrollPlan),
+    Leave { epoch: u64, at: Instant },
 }
 
 pub struct Motion {
@@ -188,6 +191,7 @@ impl Motion {
         match &self.pending {
             Some(Pending::Move(m)) => Some(m.next_tick),
             Some(Pending::Scroll(s)) => Some(s.next),
+            Some(Pending::Leave { at, .. }) => Some(*at),
             None => None,
         }
     }
@@ -206,14 +210,17 @@ impl Motion {
     ) {
         match msg {
             FocusEnter { x, y, .. } => {
-                self.pending = None;
+                // A rapid re-entry must release the previous epoch first.
+                if let Some(Pending::Leave { epoch, .. }) = self.pending.take() {
+                    emit(FocusLeave { epoch });
+                }
                 self.cursor = Point::new(x, y);
                 self.last_packet = Some(now);
                 self.last_emit = Some(now);
                 self.avg_gap_ms = None;
                 // Enter and the first coalesced move often arrive in one TLS
                 // write. Give the actual edge one display frame before moving.
-                self.entry_until = Some(now + FRAME);
+                self.entry_until = Some(now + EDGE_FRAME);
                 emit(msg);
             }
             FocusLeave { epoch } => {
@@ -221,12 +228,19 @@ impl Motion {
                 if epoch != 0 {
                     self.flush_move(&mut emit, now);
                 }
+                // Hiding immediately after the final CGEventPost can make the
+                // last visible position several samples short of the edge.
+                let hide_at = self.last_emit.map(|t| t + EDGE_FRAME);
                 self.entry_until = None;
                 self.pending = None;
                 self.last_packet = None;
                 self.last_emit = None;
                 self.avg_gap_ms = None;
-                emit(msg);
+                if let Some(at) = hide_at.filter(|at| epoch != 0 && *at > now) {
+                    self.pending = Some(Pending::Leave { epoch, at });
+                } else {
+                    emit(msg);
+                }
             }
             PointerMove {
                 epoch,
@@ -308,7 +322,13 @@ impl Motion {
                 } else {
                     let g_ms = gap.map_or(0.0, |g| g.as_secs_f64() * 1000.0);
                     if n == 1 && g_ms < 24.0 {
-                        Duration::ZERO
+                        // Split sustained ~60 Hz input into two display steps.
+                        // First half now, second in 8 ms, before the next packet.
+                        if g_ms >= 13.0 && self.entry_until.is_none_or(|t| now > t) {
+                            FRAME * 2
+                        } else {
+                            Duration::ZERO
+                        }
                     } else {
                         // Track the real arrival interval with a small +4 ms jitter cushion
                         // so 80 ms batches glide seamlessly without freezing between packets.
@@ -421,6 +441,11 @@ impl Motion {
 
     fn tick(&mut self, now: Instant, mut emit: impl FnMut(WireMessage)) {
         match &mut self.pending {
+            Some(Pending::Leave { epoch, at }) if now >= *at => {
+                let epoch = *epoch;
+                self.pending = None;
+                emit(FocusLeave { epoch });
+            }
             Some(Pending::Move(plan)) => {
                 if now < plan.next_tick {
                     return;
@@ -693,13 +718,11 @@ mod tests {
             assert_eq!(out, vec![movement(40., 40.)]);
             assert!(m.deadline().is_none());
         }
-        // Direct 8-16 ms stream in auto mode also passes through immediately.
+        // Direct streams pass through immediately once the edge is visible.
         let mut m = Motion::new(None);
         m.input(enter(), now, |_| {});
         let mut out = Vec::new();
-        m.input(movement(40., 40.), now + Duration::from_millis(16), |e| {
-            out.push(e)
-        });
+        m.input(movement(40., 40.), now + EDGE_FRAME, |e| out.push(e));
         assert_eq!(out, vec![movement(40., 40.)]);
         assert!(m.deadline().is_none());
     }
@@ -752,6 +775,8 @@ mod tests {
         motion.input(movement(800., -639.), t, |e| events.push(e));
         assert_eq!(events, vec![start]);
         motion.tick(t + FRAME, |e| events.push(e));
+        assert_eq!(events.len(), 1);
+        motion.tick(t + EDGE_FRAME, |e| events.push(e));
         assert!(motion.cursor.x < 1439.);
         motion.input(movement(1439., 639.), t + Duration::from_millis(50), |e| {
             events.push(e)
@@ -762,9 +787,52 @@ mod tests {
             |e| events.push(e),
         );
         assert!(matches!(
-            events[events.len() - 2],
+            events[events.len() - 1],
             PointerMove { x, .. } if (x - 1439.).abs() < 1e-6
         ));
+        let hide = t + Duration::from_millis(50) + EDGE_FRAME;
+        assert_eq!(motion.deadline(), Some(hide));
+        motion.tick(hide, |e| events.push(e));
+        assert_eq!(events.last(), Some(&FocusLeave { epoch: 2 }));
         assert_eq!(motion.deadline(), None);
+    }
+
+    #[test]
+    fn sixteen_ms_stream_lands_before_next_packet_without_drift() {
+        let t = Instant::now();
+        let mut m = Motion::new(None);
+        m.input(enter(), t, |_| {});
+        let mut total = 0.;
+        for i in 1..=100 {
+            let now = t + Duration::from_millis(16 * i + 4);
+            let mut emit = |msg| {
+                if let PointerMove { dx, .. } = msg {
+                    total += dx;
+                }
+            };
+            m.input(movement(20. * i as f64, 20.), now, &mut emit);
+            assert_eq!(m.cursor.x, 20. * i as f64 - 10.);
+            m.tick(now + FRAME, emit);
+            assert_eq!(m.cursor.x, 20. * i as f64);
+            assert_eq!(m.deadline(), None);
+        }
+        assert_eq!(total, 2000.);
+    }
+
+    #[test]
+    fn rapid_reentry_cannot_hide_the_new_cursor() {
+        let t = Instant::now();
+        let mut m = Motion::new(None);
+        m.input(enter(), t, |_| {});
+        m.input(FocusLeave { epoch: 2 }, t, |_| panic!("early hide"));
+        let mut out = Vec::new();
+        let next = FocusEnter {
+            epoch: 3,
+            x: 0.,
+            y: 12.,
+        };
+        m.input(next.clone(), t + FRAME, |e| out.push(e));
+        assert_eq!(out, vec![FocusLeave { epoch: 2 }, next]);
+        m.tick(t + EDGE_FRAME, |_| panic!("stale hide"));
     }
 }

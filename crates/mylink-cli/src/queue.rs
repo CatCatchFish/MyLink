@@ -22,6 +22,7 @@ struct State {
 pub struct InputQueue {
     state: Mutex<State>,
     ready: Notify,
+    focus_ready: Notify,
     /// Optional sub-batch bucketing window for PointerMove waypoints.
     /// `None` coalesces all adjacent moves into one; `Some(Duration::ZERO)` keeps
     /// up to `max_trailing_moves` distinct received waypoints before coalescing.
@@ -34,6 +35,7 @@ impl Default for InputQueue {
         Self {
             state: Mutex::new(State::default()),
             ready: Notify::new(),
+            focus_ready: Notify::new(),
             move_bucket: None,
             max_trailing_moves: 1,
         }
@@ -45,6 +47,7 @@ impl InputQueue {
         Self {
             state: Mutex::new(State::default()),
             ready: Notify::new(),
+            focus_ready: Notify::new(),
             move_bucket: Some(bucket),
             max_trailing_moves: max_trailing_moves.max(1),
         }
@@ -118,12 +121,34 @@ impl InputQueue {
         if matches!(msg, PointerMove { .. }) {
             st.last_move_bucket = now;
         }
+        if matches!(msg, FocusEnter { .. } | FocusLeave { .. }) {
+            self.focus_ready.notify_one();
+        }
         st.items.push_back(msg);
         // Also wake a paced consumer when a click/key follows a move.
         if st.items.len() <= 2 {
             self.ready.notify_one();
         }
         Ok(())
+    }
+
+    // Interrupt pacing without dequeuing out of order. A notification may
+    // belong to a focus change already included in the previous write.
+    #[cfg(any(windows, test))]
+    pub async fn wait_for_focus(&self) {
+        loop {
+            self.focus_ready.notified().await;
+            if self
+                .state
+                .lock()
+                .unwrap()
+                .items
+                .iter()
+                .any(|m| matches!(m, FocusEnter { .. } | FocusLeave { .. }))
+            {
+                return;
+            }
+        }
     }
 
     #[cfg(any(windows, test))]
@@ -209,6 +234,18 @@ mod tests {
             dx: 1.,
             dy: 0.,
         }
+    }
+
+    #[tokio::test]
+    async fn focus_interrupts_pacing_without_overtaking_the_last_move() {
+        let q = InputQueue::default();
+        q.push(movement(0.)).unwrap();
+        q.push(FocusLeave { epoch: 2 }).unwrap();
+        tokio::time::timeout(Duration::from_millis(50), q.wait_for_focus())
+            .await
+            .unwrap();
+        assert_eq!(q.next(None).await, movement(0.));
+        assert_eq!(q.next(None).await, FocusLeave { epoch: 2 });
     }
 
     #[tokio::test]

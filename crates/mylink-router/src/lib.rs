@@ -190,12 +190,12 @@ impl HostRouter {
     /// Immediately reclaims local Windows control and clears remote state.
     pub fn on_peer_disconnected(&mut self) {
         self.connected = false;
-        self.mac_geom = None;
         self.edge_push_acc = 0.0;
         if self.remote_focus {
-            let return_pos = self.win_geom.primary_bounds().center();
+            let return_pos = self.map_mac_to_win_return(self.remote_cursor);
             self.force_local(Some(return_pos), false);
         }
+        self.mac_geom = None;
     }
 
     /// Toggle focus programmatically (e.g., via shortcut).
@@ -207,7 +207,14 @@ impl HostRouter {
             let return_pos = self.map_mac_to_win_return(self.remote_cursor);
             self.leave_remote(return_pos);
         } else if let Some(ref mac) = self.mac_geom {
-            let entry = mac.primary_bounds().center();
+            let source = self.win_geom.union_bounds();
+            let entry = opposite_edge(
+                source,
+                mac,
+                self.cfg.mac_edge,
+                source.center(),
+                -self.cfg.edge_offset,
+            );
             self.enter_remote(entry);
         }
     }
@@ -404,6 +411,15 @@ impl HostRouter {
                 self.edge_push_acc += outward;
                 if self.edge_push_acc >= self.cfg.edge_resistance_px {
                     let crossing = edge_intersection(u, self.cfg.mac_edge, pos, proposed);
+                    if !self
+                        .win_geom
+                        .displays
+                        .iter()
+                        .any(|d| d.bounds.contains(crossing))
+                    {
+                        self.edge_push_acc = 0.0;
+                        return Disposition::Pass;
+                    }
                     let entry = opposite_edge(
                         u,
                         self.mac_geom.as_ref().unwrap(),
@@ -472,9 +488,11 @@ impl HostRouter {
             if overshoot > 0.0 {
                 self.edge_push_acc += overshoot;
                 let threshold = self.cfg.edge_resistance_px * scale.max(0.5);
-                if self.edge_push_acc >= threshold {
-                    let crossing =
-                        edge_intersection(mac_union, return_edge, self.remote_cursor, raw_next);
+                let crossing =
+                    edge_intersection(mac_union, return_edge, self.remote_cursor, raw_next);
+                if !mac.displays.iter().any(|d| d.bounds.contains(crossing)) {
+                    self.edge_push_acc = 0.0;
+                } else if self.edge_push_acc >= threshold {
                     // The last sampled point may still be well inside the Mac.
                     // Finish the move at the seam before releasing focus.
                     self.outputs
@@ -668,7 +686,20 @@ fn opposite_edge(
             d.top(),
         ),
     };
-    dest.clamp_to_nearest_display(entry)
+    // The nearest display in a staggered layout may be on an internal
+    // seam. Project only along the selected outer edge, never inward.
+    dest.displays
+        .iter()
+        .map(|display| display.bounds.clamp(entry))
+        .filter(|p| match side {
+            EdgeSide::Left | EdgeSide::Right => p.x == entry.x,
+            EdgeSide::Top | EdgeSide::Bottom => p.y == entry.y,
+        })
+        .min_by(|a, b| {
+            let distance = |p: &Point| (p.x - entry.x).abs() + (p.y - entry.y).abs();
+            distance(a).total_cmp(&distance(b))
+        })
+        .unwrap_or(entry)
 }
 
 /// Maps a Windows physical HID key to the target macOS HID key according to user preset.
@@ -1072,6 +1103,60 @@ mod tests {
                 expected
             );
         }
+    }
+
+    #[test]
+    fn shortcut_and_disconnect_use_the_shared_edge() {
+        let (win, mac) = test_geoms();
+        let mut r = HostRouter::new(
+            RouterConfig {
+                mac_edge: EdgeSide::Left,
+                ..Default::default()
+            },
+            win,
+        );
+        r.on_peer_connected(mac);
+        r.toggle_focus();
+        assert_eq!(r.remote_cursor().x, 1511.);
+        r.drain_outputs();
+        r.on_peer_disconnected();
+        assert!(r.drain_outputs().iter().any(|o| matches!(
+            o, RouterOutput::SetCaptureMode {
+                mode: CaptureMode::Local, warp_to: Some(p),
+            } if p.x == 0.
+        )));
+    }
+
+    #[test]
+    fn staggered_displays_never_land_on_an_internal_seam() {
+        let (mut win, mac) = test_geoms();
+        win.displays[0].bounds = Rect::new(0., 0., 1000., 1000.);
+        let mut left = win.displays[0].clone();
+        left.bounds = Rect::new(-100., 0., 100., 200.);
+        left.is_primary = false;
+        win.displays.push(left);
+        let entry = opposite_edge(
+            mac.union_bounds(),
+            &win,
+            EdgeSide::Right,
+            Point::new(1511., 981.),
+            0.,
+        );
+        assert_eq!(entry, Point::new(-100., 199.));
+        let mut router = HostRouter::new(
+            RouterConfig {
+                mac_edge: EdgeSide::Left,
+                ..Default::default()
+            },
+            win,
+        );
+        router.on_peer_connected(mac);
+        let event = CapturedEvent {
+            cursor: Some(Point::new(0., 900.)),
+            event: InputEvent::PointerDelta { dx: -200., dy: 0. },
+        };
+        assert_eq!(router.on_local_event(&event), Disposition::Pass);
+        assert!(!router.is_remote());
     }
 
     #[test]

@@ -1095,7 +1095,7 @@ impl MyLinkDesktopApp {
                     ui,
                     theme,
                     "Wi-Fi 流畅批处理",
-                    Some("网络不稳时建议保持 80 ms"),
+                    Some("建议 16 ms，网络不稳可调至 80 ms"),
                     |ui| {
                         if ui_mac::oink_slider(
                             ui,
