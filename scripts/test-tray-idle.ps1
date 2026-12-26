@@ -69,18 +69,32 @@ if ($MeasureFrequency) {
     $nominalMHz = (Get-CimInstance Win32_Processor | Select-Object -First 1).MaxClockSpeed
     "app=off nominalMHz=$nominalMHz $(Measure-MyLinkInterval)"
 }
+if (Get-Process -Name mylink-app -ErrorAction SilentlyContinue) {
+    throw 'Exit MyLink before running the isolated tray test.'
+}
 $original = $env:APPDATA
 $root = Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString())
 try {
     $env:APPDATA = $root
     New-Item -ItemType Directory -Path "$root\MyLink" | Out-Null
     foreach ($minimized in $true, $false) {
-        @{ host_auto_start=$false; start_minimized=$minimized; clipboard_sync=$false } |
+        @{ host_auto_start=$false; start_minimized=$true; clipboard_sync=$false } |
             ConvertTo-Json | Set-Content "$root\MyLink\config.json" -Encoding ascii
-        $p = Start-Process -FilePath $Binary -PassThru -WindowStyle Hidden
+        $options = @{ FilePath=$Binary; PassThru=$true; WindowStyle='Hidden' }
+        if ($minimized) { $options.ArgumentList='--background' }
+        $p = Start-Process @options
         try {
             Start-Sleep -Seconds 2
             $window = Wait-MyLinkWindow $p (!$minimized)
+            if ($minimized) {
+                # A second ordinary launch must wake the original host.
+                $duplicate = Start-Process -FilePath $Binary -PassThru -WindowStyle Hidden
+                if (!$duplicate.WaitForExit(5000)) { throw 'Duplicate host did not exit' }
+                $window = Wait-MyLinkWindow $p $true
+                Start-Sleep -Milliseconds 500
+                if (![MyLinkTrayCheck]::PostMessageW($window,16,0,0)) { throw 'Close failed' }
+                $window = Wait-MyLinkWindow $p $false
+            }
             foreach ($round in 1..$Rounds) {
                 if ($round -gt 1) {
                     $tray = [MyLinkTrayCheck]::Find($p.Id, $true)
@@ -105,11 +119,14 @@ try {
                 if ($p.HasExited -or [MyLinkTrayCheck]::IsWindowVisible($window)) { throw 'Expected tray mode' }
                 $usage = ($p.CPU - $base) * 100 / $timer.Elapsed.TotalSeconds
                 $delta = [MyLinkTrayCheck]::Cycles($p.Handle) - $cycles
-                "start_minimized=$minimized round=$round single-core={0:N2}% cycles=$delta $system" -f $usage
+                "background=$minimized round=$round single-core={0:N2}% cycles=$delta $system" -f $usage
                 if (!$ReportOnly -and $usage -gt 5) { throw 'High CPU usage while hidden' }
             }
         } finally {
-            if (!$p.HasExited) { Stop-Process -InputObject $p }
+            if (!$p.HasExited) {
+                Stop-Process -InputObject $p
+                if (!$p.WaitForExit(5000)) { throw 'Timed out stopping tray test' }
+            }
         }
     }
 } finally {

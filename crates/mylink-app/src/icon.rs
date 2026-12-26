@@ -1,8 +1,4 @@
-//! High-craft, 4x4 supersampled SDF icon renderer for MyLink.
-//!
-//! Renders a unified Oink-inspired warm coral continuous-squircle icon with plump
-//! Windows + Mac displays and a mint cross-screen link bridge, crisp from 16x16 tray
-//! icons up to 256x256 Windows Explorer / macOS Dock icons.
+//! MyLink mark. Two open links share one diagonal stroke.
 
 use eframe::egui;
 
@@ -10,8 +6,6 @@ pub const WINDOW_ICON_SIZE: u32 = 128;
 pub const TRAY_ICON_SIZE: u32 = 64;
 
 /// Renders a square `size x size` RGBA icon with 4x4 supersampled anti-aliasing.
-/// `active = true` produces the signature warm coral-peach + mint-bridge brand icon;
-/// `active = false` produces the calm warm-stone idle tray icon.
 pub fn render_rgba_sized(size: u32, active: bool) -> Vec<u8> {
     let mut rgba = vec![0u8; (size * size * 4) as usize];
     let inv = 1.0 / size as f32;
@@ -54,170 +48,40 @@ fn sample_icon(u: f32, v: f32, active: bool, aa: f32) -> [f32; 4] {
     let px = u - 0.5;
     let py = v - 0.5;
 
-    // 1. Outer macOS continuous superellipse squircle (n = 4.6)
-    let d_sq = sd_squircle(px, py, 0.455, 4.6);
-    if d_sq > aa * 2.0 {
-        return [0.0, 0.0, 0.0, 0.0];
+    let edge = sd_squircle(px, py, 0.465, 4.5);
+    if edge > aa {
+        return [0.; 4];
     }
-    let outer_alpha = smooth_cov(d_sq, aa);
-
-    // Background gradient + soft top-left bloom
-    let diag = ((u * 0.72 + v * 0.92) - 0.14).clamp(0.0, 1.0);
+    let depth = (0.30 * u + 0.85 * v - 0.065).clamp(0., 1.);
     let mut bg = if active {
-        let base = lerp3([1.00, 0.57, 0.47], [0.86, 0.29, 0.28], diag);
-        let bloom = (1.0 - hypot(u - 0.28, v - 0.20) * 1.45).clamp(0.0, 1.0);
-        let b2 = bloom * bloom;
-        [
-            (base[0] + 0.09 * b2).min(1.0),
-            (base[1] + 0.08 * b2).min(1.0),
-            (base[2] + 0.05 * b2).min(1.0),
-        ]
+        lerp3([0.025, 0.80, 0.72], [0.035, 0.18, 0.43], depth)
     } else {
-        let base = lerp3([0.38, 0.35, 0.33], [0.23, 0.21, 0.20], diag);
-        let bloom = (1.0 - hypot(u - 0.30, v - 0.22) * 1.5).clamp(0.0, 1.0);
-        let b2 = bloom * bloom;
-        [
-            (base[0] + 0.05 * b2).min(1.0),
-            (base[1] + 0.05 * b2).min(1.0),
-            (base[2] + 0.04 * b2).min(1.0),
-        ]
+        lerp3([0.42, 0.53, 0.65], [0.10, 0.17, 0.29], depth)
     };
-
-    // Crisp Apple-style inner top specular rim & gentle bottom grounding rim
-    let inner_rim = smoothstep(-0.018, -0.004, d_sq) * smoothstep(0.002, -0.003, d_sq);
-    let top_weight = smoothstep(0.58, 0.06, v);
-    let bot_weight = smoothstep(0.58, 0.96, v);
-    bg = blend3(
-        bg,
-        [1.0, 0.97, 0.95],
-        inner_rim * top_weight * if active { 0.34 } else { 0.20 },
-    );
-    bg = blend3(
-        bg,
-        [0.42, 0.10, 0.10],
-        inner_rim * bot_weight * if active { 0.22 } else { 0.18 },
-    );
-
-    // 2. Sleek plump twin displays (left: desktop monitor, right: MacBook)
-    let d_left = sd_rounded_box(u - 0.306, v - 0.474, 0.166, 0.130, 0.044);
-    let d_right = sd_rounded_box(u - 0.696, v - 0.490, 0.152, 0.114, 0.040);
-    let d_left_stand = sd_rounded_box(u - 0.306, v - 0.652, 0.062, 0.016, 0.016);
-    let d_right_base = sd_rounded_box(u - 0.696, v - 0.652, 0.106, 0.016, 0.016);
-
-    // Soft grounded shadow beneath the two displays
-    let d_left_sh = sd_rounded_box(u - 0.306, v - 0.496, 0.166, 0.130, 0.044);
-    let d_right_sh = sd_rounded_box(u - 0.696, v - 0.512, 0.152, 0.114, 0.040);
-    let sh_cov = (smoothstep(0.032, -0.008, d_left_sh.min(d_right_sh))).powf(1.7);
-    let sh_col = if active {
-        [0.50, 0.12, 0.12]
+    let light = (1. - hypot(u - 0.15, v - 0.16) * 2.).max(0.);
+    bg = blend3(bg, [0.47, 1., 0.91], light * light * 0.42);
+    // In the local coordinates the link axis is horizontal.
+    let x = 0.8 * px - 0.6 * py;
+    let y = 0.6 * px + 0.8 * py;
+    let link = (hypot((x.abs() - 0.192).max(0.), y) - 0.133).abs() - 0.043;
+    let cap = hypot(x.abs() - 0.066, y.abs() - 0.133) - 0.043;
+    let stroke = link.max(0.066 - x.abs()).min(cap);
+    let bridge = sd_capsule(x, y, -0.145, 0., 0.145, 0., 0.042);
+    let mint = if active {
+        [0.53, 1., 0.89]
     } else {
-        [0.09, 0.08, 0.08]
+        [0.82, 0.90, 0.99]
     };
-    let mut col = blend3(bg, sh_col, sh_cov * 0.26);
-
-    // Stands / bases
-    let stand_cov = smooth_cov(d_left_stand.min(d_right_base), aa);
-    let stand_col = if active {
-        [1.00, 0.95, 0.93]
-    } else {
-        [0.86, 0.83, 0.81]
-    };
-    col = blend3(col, stand_col, stand_cov * 0.90);
-
-    // Left display fill + subtle Windows bottom bar cue
-    let left_cov = smooth_cov(d_left, aa);
-    if left_cov > 0.0 {
-        let t = ((v - 0.34) / 0.26).clamp(0.0, 1.0);
-        let mut lcol = if active {
-            lerp3([1.00, 0.996, 0.992], [0.97, 0.93, 0.91], t)
-        } else {
-            lerp3([0.96, 0.95, 0.94], [0.89, 0.87, 0.85], t)
-        };
-        let d_taskbar = sd_rounded_box(u - 0.306, v - 0.556, 0.072, 0.012, 0.012);
-        let tb_cov = smooth_cov(d_taskbar, aa);
-        let cue_col = if active {
-            [0.92, 0.63, 0.59]
-        } else {
-            [0.64, 0.60, 0.58]
-        };
-        lcol = blend3(lcol, cue_col, tb_cov * 0.58);
-        col = blend3(col, lcol, left_cov);
-    }
-
-    // Right display fill + subtle macOS top menu bar cue
-    let right_cov = smooth_cov(d_right, aa);
-    if right_cov > 0.0 {
-        let t = ((v - 0.37) / 0.23).clamp(0.0, 1.0);
-        let mut rcol = if active {
-            lerp3([1.00, 0.996, 0.992], [0.97, 0.93, 0.91], t)
-        } else {
-            lerp3([0.93, 0.91, 0.90], [0.86, 0.84, 0.82], t)
-        };
-        let d_menubar = sd_rounded_box(u - 0.696, v - 0.414, 0.078, 0.011, 0.011);
-        let mb_cov = smooth_cov(d_menubar, aa);
-        let cue_col = if active {
-            [0.92, 0.63, 0.59]
-        } else {
-            [0.64, 0.60, 0.58]
-        };
-        rcol = blend3(rcol, cue_col, mb_cov * 0.58);
-        col = blend3(col, rcol, right_cov);
-    }
-
-    // 3. Hero center link bridge pill + gliding chevron (active) / quiet dots (idle)
-    let d_bridge = sd_capsule(u, v, 0.436, 0.482, 0.564, 0.482, 0.056);
-
-    // Crisp outer knockout rim around bridge so it floats cleanly across both screens
-    let d_bridge_ring = d_bridge - 0.018;
-    let ring_cov = smooth_cov(d_bridge_ring, aa);
-    let ring_col = if active {
-        lerp3([0.95, 0.45, 0.39], [0.88, 0.34, 0.32], diag)
-    } else {
-        lerp3([0.33, 0.30, 0.29], [0.26, 0.24, 0.23], diag)
-    };
-    col = blend3(col, ring_col, ring_cov);
-
-    // Bridge vibrant fill
-    let bridge_cov = smooth_cov(d_bridge, aa);
-    if bridge_cov > 0.0 {
-        let bt = ((v - 0.425) / 0.115).clamp(0.0, 1.0);
-        let mut bcol = if active {
-            lerp3([0.36, 0.92, 0.64], [0.15, 0.73, 0.47], bt)
-        } else {
-            lerp3([0.95, 0.52, 0.45], [0.85, 0.37, 0.34], bt)
-        };
-
-        if active {
-            // Crisp rounded forward chevron ">" gliding across the bridge
-            let d_top_arm = sd_capsule(u, v, 0.484, 0.453, 0.522, 0.482, 0.014);
-            let d_bot_arm = sd_capsule(u, v, 0.484, 0.511, 0.522, 0.482, 0.014);
-            let chev_cov = smooth_cov(d_top_arm.min(d_bot_arm), aa);
-            bcol = blend3(bcol, [1.0, 1.0, 1.0], chev_cov);
-        } else {
-            // Two quiet waiting dots inside coral bridge
-            let d1 = hypot(u - 0.474, v - 0.482) - 0.018;
-            let d2 = hypot(u - 0.526, v - 0.482) - 0.018;
-            let dot_cov = smooth_cov(d1.min(d2), aa);
-            bcol = blend3(bcol, [1.0, 0.96, 0.95], dot_cov);
-        }
-        col = blend3(col, bcol, bridge_cov);
-    }
-
-    [col[0], col[1], col[2], outer_alpha]
+    let ink = if x < 0. { mint } else { [1.; 3] };
+    bg = blend3(bg, ink, smooth_cov(stroke, aa));
+    bg = blend3(bg, [1.; 3], smooth_cov(bridge, aa));
+    [bg[0], bg[1], bg[2], smooth_cov(edge, aa)]
 }
 
 fn sd_squircle(x: f32, y: f32, r: f32, p: f32) -> f32 {
     let ax = x.abs();
     let ay = y.abs();
     (ax.powf(p) + ay.powf(p)).powf(1.0 / p) - r
-}
-
-fn sd_rounded_box(x: f32, y: f32, bx: f32, by: f32, r: f32) -> f32 {
-    let qx = x.abs() - bx + r;
-    let qy = y.abs() - by + r;
-    let out = hypot(qx.max(0.0), qy.max(0.0));
-    let inside = qx.max(qy).min(0.0);
-    out + inside - r
 }
 
 fn sd_capsule(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32, r: f32) -> f32 {
@@ -296,11 +160,25 @@ mod tests {
     fn export_icon_assets() {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets");
         let _ = std::fs::create_dir_all(&dir);
-        for &size in &[16u32, 24, 32, 48, 64, 128, 256] {
-            let rgba = render_rgba_sized(size, true);
-            std::fs::write(dir.join(format!("raw_active_{size}.rgba")), rgba).unwrap();
+        use std::io::Cursor;
+        let sizes = [16u32, 24, 32, 48, 64, 128, 256];
+        let mut ico = vec![0, 0, 1, 0, sizes.len() as u8, 0];
+        let mut pixels = Vec::new();
+        for size in sizes {
+            let image =
+                image::RgbaImage::from_raw(size, size, render_rgba_sized(size, true)).unwrap();
+            let mut buf = Cursor::new(Vec::new());
+            image.write_to(&mut buf, image::ImageFormat::Png).unwrap();
+            let png = buf.into_inner();
+            if size == 256 {
+                std::fs::write(dir.join("mylink-icon.png"), &png).unwrap();
+            }
+            ico.extend([size as u8, size as u8, 0, 0, 1, 0, 32, 0]);
+            ico.extend((png.len() as u32).to_le_bytes());
+            ico.extend(((6 + sizes.len() * 16 + pixels.len()) as u32).to_le_bytes());
+            pixels.extend(png);
         }
-        let idle = render_rgba_sized(256, false);
-        std::fs::write(dir.join("raw_idle_256.rgba"), idle).unwrap();
+        ico.extend(pixels);
+        std::fs::write(dir.join("mylink.ico"), ico).unwrap();
     }
 }

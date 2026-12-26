@@ -30,11 +30,11 @@ fn upload(ctx: &egui::Context, name: &str, img: image::RgbImage) -> TextureHandl
 fn landscape(mac: bool) -> image::RgbImage {
     let colors = if mac {
         [
-            [78, 49, 128],
-            [255, 148, 118],
-            [198, 83, 123],
-            [105, 60, 136],
-            [48, 36, 91],
+            [9, 85, 117],
+            [143, 247, 220],
+            [37, 181, 165],
+            [11, 133, 139],
+            [12, 69, 99],
         ]
     } else {
         [
@@ -148,7 +148,7 @@ fn screen(
         if wide { 44. } else { 24. },
     );
     let box_rect = Rect::from_center_size(panel.center(), size);
-    p.rect_filled(box_rect, 8, Color32::from_black_alpha(130));
+    p.rect_filled(box_rect, 8, Color32::from_rgba_unmultiplied(5, 23, 44, 182));
     p.text(
         box_rect.center() - Vec2::new(0., if wide { 8. } else { 0. }),
         Align2::CENTER_CENTER,
@@ -182,7 +182,7 @@ pub fn show_layout_canvas(
     let mac = Vec2::new((mw / mh).clamp(0.5, 3.) as f32, 1.) * (mh / wh).clamp(0.76, 1.15) as f32;
     let width = ui.available_width();
     let (rect, r) = ui.allocate_exact_size(
-        Vec2::new(width, (width * 0.49).clamp(238., 390.)),
+        Vec2::new(width, (width * 0.395).clamp(206., 330.)),
         Sense::click_and_drag(),
     );
     let p = ui.painter_at(rect);
@@ -294,7 +294,7 @@ pub fn show_layout_canvas(
     p.text(
         rect.center_bottom() - Vec2::new(0., 10.),
         Align2::CENTER_BOTTOM,
-        "拖动 Mac 调整位置，靠近中线时自动对齐",
+        "拖动 Mac 屏幕调整位置，靠近中线自动对齐",
         FontId::proportional(12.),
         theme.text_secondary,
     );

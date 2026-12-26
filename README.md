@@ -30,8 +30,9 @@ cargo build --locked --release --bin mylink-app
 
 打包时先运行 `cargo build --locked --release --bin mylink-app --bin mylink`，再用 Inno Setup 6 编译 `scripts\MyLink.iss`，得到 `target\installer\MyLink-Setup-x64.exe`。
 
-- **macOS 系统设置风格界面**：左侧导航栏 + 分组卡片，支持浅色 / 深色主题切换。
+- **macOS 系统设置风格界面**：顶部导航栏 + 分组卡片，支持浅色 / 深色主题切换。
 - **双向剪切板共享**：Windows 与 macOS 之间自动通过 TLS 1.3 加密通道同步复制的文本内容（支持一键开关，内置 SHA-256 防回环）。
+- **启动方式**：Windows 双击程序时始终打开设备连接页。需要静默启动时，在偏好设置中打开「后台启动时收进托盘」，通过 `mylink-app.exe --background` 启动。
 - **系统托盘**：关闭窗口自动隐藏到右下角系统托盘（无黑框控制台），单击/双击托盘图标恢复窗口，右键支持「暂停/恢复穿屏」「切换屏幕」「退出」（退出时自动清理托盘图标）。
 - **可视化拖拽屏幕布局**：直接在界面上拖动 `macOS` 屏幕到 Windows 的左/右/上/下四侧，并可上下/左右微调偏移量，修改即时生效无需重连；所有配置自动保存到 `%APPDATA%\MyLink\config.json`。
 

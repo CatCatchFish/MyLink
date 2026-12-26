@@ -1,13 +1,11 @@
-//! Soft, flat, quiet UI system inspired by Oink:
-//! warm ink-and-neutral flat surfaces, 1px hairlines, large continuous corner radii,
-//! a single friendly coral accent, and crisp vector micro-illustrations.
+//! Shared desktop palette, surface treatments and controls.
 
 use eframe::egui::{
     self, Align, Align2, Color32, CornerRadius, FontId, Layout, Pos2, Rect, RichText, Sense, Shape,
     Stroke, StrokeKind, Vec2,
 };
 
-/// Warm ink-and-neutral palette with a single friendly coral accent.
+/// Semantic colors shared by the light and dark themes.
 #[derive(Clone, Copy, Debug)]
 #[allow(dead_code)]
 pub struct MacTheme {
@@ -50,72 +48,72 @@ impl MacTheme {
         if dark {
             Self {
                 dark: true,
-                canvas_bg: Color32::from_rgb(24, 23, 22),
-                card_bg: Color32::from_rgb(34, 32, 31),
-                card_border: Color32::from_rgb(52, 49, 46),
-                soft_bg: Color32::from_rgb(42, 40, 38),
-                soft_border: Color32::from_rgb(60, 56, 53),
-                divider: Color32::from_rgb(48, 45, 43),
-                text_primary: Color32::from_rgb(245, 242, 238),
-                text_secondary: Color32::from_rgb(164, 158, 150),
-                accent: Color32::from_rgb(242, 122, 108),
-                accent_soft: Color32::from_rgb(56, 36, 34),
-                accent_border: Color32::from_rgb(104, 60, 55),
-                green: Color32::from_rgb(68, 204, 138),
-                green_soft: Color32::from_rgb(28, 49, 40),
-                green_border: Color32::from_rgb(48, 92, 72),
-                amber: Color32::from_rgb(236, 162, 74),
-                amber_soft: Color32::from_rgb(54, 42, 28),
-                amber_border: Color32::from_rgb(102, 76, 44),
-                red: Color32::from_rgb(240, 96, 92),
-                red_soft: Color32::from_rgb(58, 32, 32),
-                red_border: Color32::from_rgb(112, 54, 54),
-                seg_track: Color32::from_rgb(28, 27, 26),
-                seg_thumb: Color32::from_rgb(52, 49, 46),
-                seg_thumb_border: Color32::from_rgb(70, 66, 62),
-                switch_off: Color32::from_rgb(68, 64, 60),
-                btn_bg: Color32::from_rgb(44, 42, 40),
-                btn_bg_hover: Color32::from_rgb(56, 53, 50),
-                btn_border: Color32::from_rgb(68, 64, 60),
-                input_bg: Color32::from_rgb(26, 25, 24),
-                stage_bg: Color32::from_rgb(28, 27, 26),
-                stage_border: Color32::from_rgb(52, 49, 46),
-                stage_dot: Color32::from_rgb(52, 49, 46),
+                canvas_bg: Color32::from_rgb(11, 20, 33),
+                card_bg: Color32::from_rgb(18, 31, 46),
+                card_border: Color32::from_rgb(36, 54, 74),
+                soft_bg: Color32::from_rgb(26, 44, 64),
+                soft_border: Color32::from_rgb(42, 64, 83),
+                divider: Color32::from_rgb(35, 54, 74),
+                text_primary: Color32::from_rgb(233, 243, 252),
+                text_secondary: Color32::from_rgb(158, 181, 201),
+                accent: Color32::from_rgb(0, 136, 126),
+                accent_soft: Color32::from_rgb(20, 58, 64),
+                accent_border: Color32::from_rgb(36, 89, 88),
+                green: Color32::from_rgb(96, 232, 195),
+                green_soft: Color32::from_rgb(16, 54, 50),
+                green_border: Color32::from_rgb(32, 87, 80),
+                amber: Color32::from_rgb(177, 188, 255),
+                amber_soft: Color32::from_rgb(38, 50, 83),
+                amber_border: Color32::from_rgb(64, 85, 136),
+                red: Color32::from_rgb(255, 121, 136),
+                red_soft: Color32::from_rgb(61, 35, 52),
+                red_border: Color32::from_rgb(98, 46, 64),
+                seg_track: Color32::from_rgb(11, 24, 40),
+                seg_thumb: Color32::from_rgb(34, 68, 91),
+                seg_thumb_border: Color32::from_rgb(49, 84, 108),
+                switch_off: Color32::from_rgb(66, 87, 110),
+                btn_bg: Color32::from_rgb(27, 49, 70),
+                btn_bg_hover: Color32::from_rgb(33, 67, 90),
+                btn_border: Color32::from_rgb(48, 73, 94),
+                input_bg: Color32::from_rgb(13, 26, 41),
+                stage_bg: Color32::from_rgb(12, 25, 41),
+                stage_border: Color32::from_rgb(39, 59, 81),
+                stage_dot: Color32::from_rgb(35, 58, 80),
             }
         } else {
             Self {
                 dark: false,
-                canvas_bg: Color32::from_rgb(250, 249, 247),
+                canvas_bg: Color32::from_rgb(241, 245, 249),
                 card_bg: Color32::from_rgb(255, 255, 255),
-                card_border: Color32::from_rgb(234, 230, 224),
-                soft_bg: Color32::from_rgb(244, 241, 236),
-                soft_border: Color32::from_rgb(228, 223, 216),
-                divider: Color32::from_rgb(240, 236, 231),
-                text_primary: Color32::from_rgb(33, 30, 28),
-                text_secondary: Color32::from_rgb(112, 106, 99),
-                accent: Color32::from_rgb(234, 107, 94),
-                accent_soft: Color32::from_rgb(254, 242, 240),
-                accent_border: Color32::from_rgb(247, 212, 206),
-                green: Color32::from_rgb(42, 174, 114),
-                green_soft: Color32::from_rgb(237, 249, 243),
-                green_border: Color32::from_rgb(196, 234, 215),
-                amber: Color32::from_rgb(214, 128, 38),
-                amber_soft: Color32::from_rgb(254, 246, 235),
-                amber_border: Color32::from_rgb(244, 218, 182),
-                red: Color32::from_rgb(218, 72, 68),
-                red_soft: Color32::from_rgb(254, 242, 242),
-                red_border: Color32::from_rgb(246, 206, 204),
-                seg_track: Color32::from_rgb(241, 238, 233),
+                card_border: Color32::from_rgb(220, 229, 237),
+                soft_bg: Color32::from_rgb(234, 241, 247),
+                soft_border: Color32::from_rgb(215, 227, 237),
+                divider: Color32::from_rgb(229, 237, 243),
+                text_primary: Color32::from_rgb(16, 39, 61),
+                text_secondary: Color32::from_rgb(82, 107, 128),
+                accent: Color32::from_rgb(0, 119, 111),
+                accent_soft: Color32::from_rgb(227, 247, 244),
+                accent_border: Color32::from_rgb(176, 231, 223),
+                green: Color32::from_rgb(0, 119, 99),
+                green_soft: Color32::from_rgb(222, 247, 239),
+                green_border: Color32::from_rgb(165, 230, 214),
+                amber: Color32::from_rgb(72, 91, 163),
+                amber_soft: Color32::from_rgb(239, 242, 255),
+                amber_border: Color32::from_rgb(214, 223, 250),
+                red: Color32::from_rgb(186, 51, 77),
+                red_soft: Color32::from_rgb(255, 240, 243),
+                red_border: Color32::from_rgb(255, 212, 223),
+                seg_track: Color32::from_rgb(234, 240, 245),
                 seg_thumb: Color32::from_rgb(255, 255, 255),
-                seg_thumb_border: Color32::from_rgb(226, 221, 214),
-                switch_off: Color32::from_rgb(220, 215, 209),
+                seg_thumb_border: Color32::from_rgb(210, 223, 233),
+                switch_off: Color32::from_rgb(179, 196, 210),
                 btn_bg: Color32::from_rgb(255, 255, 255),
-                btn_bg_hover: Color32::from_rgb(248, 245, 241),
-                btn_border: Color32::from_rgb(226, 221, 214),
-                input_bg: Color32::from_rgb(250, 249, 247),
-                stage_bg: Color32::from_rgb(246, 244, 240),
-                stage_border: Color32::from_rgb(232, 227, 220),
-                stage_dot: Color32::from_rgb(220, 214, 206),
+                btn_bg_hover: Color32::from_rgb(234, 248, 248),
+                btn_border: Color32::from_rgb(207, 220, 230),
+                input_bg: Color32::from_rgb(246, 249, 252),
+                stage_bg: Color32::from_rgb(234, 242, 247),
+                stage_border: Color32::from_rgb(216, 229, 238),
+                stage_dot: Color32::from_rgb(201, 218, 230),
             }
         }
     }
@@ -158,11 +156,12 @@ impl MacTheme {
         visuals.widgets.active.corner_radius = CornerRadius::same(10);
 
         visuals.slider_trailing_fill = true;
+        visuals.hyperlink_color = if self.dark { self.green } else { self.accent };
 
         ctx.set_visuals(visuals);
 
         let mut style = (*ctx.global_style()).clone();
-        style.spacing.item_spacing = Vec2::new(8.0, 6.0);
+        style.spacing.item_spacing = Vec2::new(8.0, 5.0);
         style.spacing.button_padding = Vec2::new(12.0, 6.0);
         style.spacing.slider_width = 152.0;
         style.spacing.interact_size.y = 28.0;
@@ -179,170 +178,121 @@ pub enum LinkMood {
     Paused,
 }
 
-/// Draws a charming flat vector twin-screen illustration reflecting connection state.
-pub fn draw_link_companion(
-    painter: &egui::Painter,
-    rect: Rect,
-    theme: &MacTheme,
-    mood: LinkMood,
-    time_sec: f64,
-) {
-    let (bg, border, left_col, right_col) = match mood {
-        LinkMood::Idle => (
-            theme.accent_soft,
-            theme.accent_border,
-            theme.text_primary,
-            theme.accent,
-        ),
-        LinkMood::Searching => (
-            theme.amber_soft,
-            theme.amber_border,
-            theme.text_primary,
-            theme.amber,
-        ),
-        LinkMood::Connected => (
-            theme.green_soft,
-            theme.green_border,
-            theme.text_primary,
-            theme.green,
-        ),
-        LinkMood::Paused => (
-            theme.amber_soft,
-            theme.amber_border,
-            theme.text_secondary,
-            theme.amber,
-        ),
-    };
-
-    painter.rect(
-        rect,
-        CornerRadius::same(14),
-        bg,
-        Stroke::new(1.0_f32, border),
-        StrokeKind::Inside,
-    );
-
-    let cy = rect.center().y - 1.0;
-    let left_scr = Rect::from_center_size(Pos2::new(rect.left() + 17.0, cy), Vec2::new(15.0, 12.0));
-    let right_scr =
-        Rect::from_center_size(Pos2::new(rect.right() - 17.0, cy), Vec2::new(15.0, 12.0));
-
-    // Left screen (local)
-    painter.rect_stroke(
-        left_scr,
-        CornerRadius::same(4),
-        Stroke::new(1.6_f32, left_col),
-        StrokeKind::Inside,
-    );
-    painter.line_segment(
-        [
-            Pos2::new(left_scr.center().x - 3.5, left_scr.bottom() + 2.5),
-            Pos2::new(left_scr.center().x + 3.5, left_scr.bottom() + 2.5),
-        ],
-        Stroke::new(1.5_f32, left_col),
-    );
-    // Tiny friendly eyes inside left screen
-    painter.circle_filled(Pos2::new(left_scr.center().x - 2.4, cy - 0.5), 1.1, left_col);
-    painter.circle_filled(Pos2::new(left_scr.center().x + 2.4, cy - 0.5), 1.1, left_col);
-
-    // Right screen (remote)
-    match mood {
-        LinkMood::Idle => {
-            // Soft waiting state
-            painter.rect_stroke(
-                right_scr,
-                CornerRadius::same(4),
-                Stroke::new(1.5_f32, right_col),
-                StrokeKind::Inside,
-            );
-            // Sleepy dashes inside waiting screen
-            painter.line_segment(
-                [Pos2::new(right_scr.center().x - 3.6, cy), Pos2::new(right_scr.center().x - 1.2, cy)],
-                Stroke::new(1.3_f32, right_col),
-            );
-            painter.line_segment(
-                [Pos2::new(right_scr.center().x + 1.2, cy), Pos2::new(right_scr.center().x + 3.6, cy)],
-                Stroke::new(1.3_f32, right_col),
-            );
-            // Two quiet waiting dots in the gap
-            painter.circle_filled(Pos2::new(rect.center().x - 2.5, cy), 1.3, right_col);
-            painter.circle_filled(Pos2::new(rect.center().x + 2.5, cy), 1.3, right_col);
-        }
-        LinkMood::Searching => {
-            painter.rect_stroke(
-                right_scr,
-                CornerRadius::same(4),
-                Stroke::new(1.6_f32, right_col),
-                StrokeKind::Inside,
-            );
-            // Smooth bouncing signal dot between the two screens
-            let phase = ((time_sec * 2.8).sin() * 0.5 + 0.5) as f32;
-            let dot_x = egui::lerp((left_scr.right() + 3.0)..=(right_scr.left() - 3.0), phase);
-            painter.circle_filled(Pos2::new(dot_x, cy), 2.3, right_col);
-            painter.circle_filled(Pos2::new(right_scr.center().x - 2.4, cy - 0.5), 1.1, right_col);
-            painter.circle_filled(Pos2::new(right_scr.center().x + 2.4, cy - 0.5), 1.1, right_col);
-        }
-        LinkMood::Connected => {
-            painter.rect_filled(right_scr, CornerRadius::same(4), right_col);
-            // Happy eyes on connected screen
-            painter.circle_filled(Pos2::new(right_scr.center().x - 2.4, cy - 0.5), 1.1, Color32::WHITE);
-            painter.circle_filled(Pos2::new(right_scr.center().x + 2.4, cy - 0.5), 1.1, Color32::WHITE);
-            // Solid lively bridge line
-            painter.line_segment(
-                [
-                    Pos2::new(left_scr.right() + 2.0, cy),
-                    Pos2::new(right_scr.left() - 2.0, cy),
-                ],
-                Stroke::new(2.2_f32, right_col),
-            );
-        }
-        LinkMood::Paused => {
-            painter.rect_stroke(
-                right_scr,
-                CornerRadius::same(4),
-                Stroke::new(1.6_f32, right_col),
-                StrokeKind::Inside,
-            );
-            // Pause bars in center
-            painter.line_segment(
-                [Pos2::new(rect.center().x - 2.0, cy - 3.5), Pos2::new(rect.center().x - 2.0, cy + 3.5)],
-                Stroke::new(1.8_f32, right_col),
-            );
-            painter.line_segment(
-                [Pos2::new(rect.center().x + 2.0, cy - 3.5), Pos2::new(rect.center().x + 2.0, cy + 3.5)],
-                Stroke::new(1.8_f32, right_col),
+/// Static vector artwork: signal paths and two displays. No animation timer.
+pub fn connection_art(p: &egui::Painter, rect: Rect, connected: bool) {
+    let mint = Color32::from_rgb(101, 248, 220);
+    let end = rect.right() - 6.;
+    let mid = rect.center().y;
+    let width = (rect.width() * 0.43).min(320.);
+    for line in 0..19 {
+        let t = line as f32 / 18.;
+        let points = (0..=48)
+            .map(|n| {
+                let x = n as f32 / 48.;
+                let wave = (x * 5.6 + t * 2.4).sin();
+                Pos2::new(end - width * (1. - x), mid + wave * 22. + (t - 0.5) * 42.)
+            })
+            .collect();
+        p.add(Shape::line(
+            points,
+            Stroke::new(
+                0.85,
+                Color32::from_rgba_unmultiplied(71, 226, 222, (18. + t * 56.) as u8),
+            ),
+        ));
+    }
+    // Fade the wave into the banner instead of cutting it at the text boundary.
+    let left = end - width - 1.;
+    let mut fade = egui::Mesh::default();
+    for (x, a) in [(left, 255), (left + width * 0.38, 0)] {
+        for y in [mid - 46., mid + 46.] {
+            fade.colored_vertex(
+                Pos2::new(x, y),
+                Color32::from_rgba_unmultiplied(14, 43, 66, a),
             );
         }
     }
+    fade.add_triangle(0, 1, 2);
+    fade.add_triangle(2, 1, 3);
+    p.add(Shape::mesh(fade));
+    let c = Pos2::new(rect.right() - 88., mid);
+    for (offset, size, ink) in [
+        (
+            Vec2::new(-18., -8.),
+            Vec2::new(78., 51.),
+            Color32::from_rgb(161, 207, 247),
+        ),
+        (Vec2::new(21., 10.), Vec2::new(66., 43.), mint),
+    ] {
+        let display = Rect::from_center_size(c + offset, size);
+        p.rect(
+            display,
+            7,
+            Color32::from_rgb(15, 52, 77),
+            Stroke::new(1.7, ink),
+            StrokeKind::Inside,
+        );
+        p.rect_filled(
+            display.shrink(5.),
+            3,
+            if connected {
+                Color32::from_rgb(19, 100, 111)
+            } else {
+                Color32::from_rgb(27, 71, 96)
+            },
+        );
+    }
+    let tip = c + Vec2::new(11., -1.);
+    p.add(Shape::convex_polygon(
+        vec![
+            tip,
+            tip + Vec2::new(22., 10.),
+            tip + Vec2::new(9., 12.),
+            tip + Vec2::new(6., 23.),
+        ],
+        Color32::WHITE,
+        Stroke::NONE,
+    ));
+    p.line_segment(
+        [tip + Vec2::new(9., 10.), tip + Vec2::new(18., 21.)],
+        Stroke::new(4., Color32::WHITE),
+    );
 }
 
-/// Renders a clean flat Oink card with large continuous rounded corners and 1px hairline.
 pub fn oink_card(
     ui: &mut egui::Ui,
     theme: &MacTheme,
     title: Option<&str>,
     content: impl FnOnce(&mut egui::Ui),
 ) {
-    if let Some(title) = title {
-        ui.horizontal(|ui| {
-            ui.add_space(4.0);
-            ui.label(
-                RichText::new(title)
-                    .size(13.5)
-                    .strong()
-                    .color(theme.text_primary),
-            );
-        });
-        ui.add_space(6.0);
-    }
-
     egui::Frame::NONE
         .fill(theme.card_bg)
-        .stroke(Stroke::new(1.0_f32, theme.card_border))
-        .corner_radius(CornerRadius::same(16))
-        .inner_margin(egui::Margin::symmetric(16, 14))
+        .stroke(Stroke::new(1., theme.card_border))
+        .corner_radius(16)
+        .inner_margin(egui::Margin::symmetric(18, 15))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
+            if let Some(title) = title {
+                ui.horizontal(|ui| {
+                    let (bar, _) = ui.allocate_exact_size(Vec2::new(4., 16.), Sense::hover());
+                    ui.painter().rect_filled(
+                        bar,
+                        2,
+                        if theme.dark {
+                            theme.green
+                        } else {
+                            theme.accent
+                        },
+                    );
+                    ui.label(
+                        RichText::new(title)
+                            .size(16.)
+                            .strong()
+                            .color(theme.text_primary),
+                    );
+                });
+                ui.add_space(6.);
+            }
             content(ui);
         });
 }
@@ -368,17 +318,9 @@ pub fn oink_row(
 ) {
     ui.horizontal(|ui| {
         ui.vertical(|ui| {
-            ui.label(
-                RichText::new(title)
-                    .size(13.5)
-                    .color(theme.text_primary),
-            );
+            ui.label(RichText::new(title).size(13.5).color(theme.text_primary));
             if let Some(sub) = subtitle {
-                ui.label(
-                    RichText::new(sub)
-                        .size(12.0)
-                        .color(theme.text_secondary),
-                );
+                ui.label(RichText::new(sub).size(12.0).color(theme.text_secondary));
             }
         });
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -387,7 +329,7 @@ pub fn oink_row(
     });
 }
 
-/// Soft pill toggle switch (`42 × 24 px`, warm coral/mint active track, smooth motion).
+/// Soft pill toggle switch (`42 × 24 px`, teal active track, smooth motion).
 pub fn oink_switch(ui: &mut egui::Ui, theme: &MacTheme, on: &mut bool) -> bool {
     let desired = Vec2::new(42.0, 24.0);
     let (rect, mut resp) = ui.allocate_exact_size(desired, Sense::click());
@@ -427,11 +369,11 @@ pub fn oink_segmented<T: Copy + PartialEq>(
     let font = FontId::proportional(13.0);
 
     let mut seg_widths = Vec::with_capacity(options.len());
-    let mut max_w = 50.0_f32;
+    let mut max_w = 46.0_f32;
     for (_, label) in options {
-        let galley = ui
-            .painter()
-            .layout_no_wrap((*label).to_string(), font.clone(), theme.text_primary);
+        let galley =
+            ui.painter()
+                .layout_no_wrap((*label).to_string(), font.clone(), theme.text_primary);
         let w = galley.size().x + 22.0;
         max_w = max_w.max(w);
         seg_widths.push(w);
@@ -457,7 +399,8 @@ pub fn oink_segmented<T: Copy + PartialEq>(
     let mut x = track_rect.left() + 3.0;
     for (idx, (val, label)) in options.iter().enumerate() {
         let w = if use_uniform { max_w } else { seg_widths[idx] };
-        let seg_rect = Rect::from_min_size(Pos2::new(x, track_rect.top() + 3.0), Vec2::new(w, 26.0));
+        let seg_rect =
+            Rect::from_min_size(Pos2::new(x, track_rect.top() + 3.0), Vec2::new(w, 26.0));
         let seg_resp = ui.interact(
             seg_rect,
             ui.scope_id().with(("oink_seg", idx, *label)),
@@ -469,7 +412,11 @@ pub fn oink_segmented<T: Copy + PartialEq>(
             ui.painter().rect(
                 seg_rect,
                 CornerRadius::same(8),
-                theme.seg_thumb,
+                if theme.dark {
+                    theme.seg_thumb
+                } else {
+                    theme.accent
+                },
                 Stroke::new(1.0_f32, theme.seg_thumb_border),
                 StrokeKind::Inside,
             );
@@ -491,7 +438,7 @@ pub fn oink_segmented<T: Copy + PartialEq>(
             *label,
             font.clone(),
             if is_selected {
-                theme.text_primary
+                Color32::WHITE
             } else {
                 theme.text_secondary
             },
@@ -537,21 +484,13 @@ pub fn oink_primary_button(
 }
 
 /// Quiet secondary flat button with hairline border.
-pub fn oink_soft_button(
-    ui: &mut egui::Ui,
-    theme: &MacTheme,
-    label: &str,
-) -> egui::Response {
+pub fn oink_soft_button(ui: &mut egui::Ui, theme: &MacTheme, label: &str) -> egui::Response {
     let resp = ui.add(
-        egui::Button::new(
-            RichText::new(label)
-                .size(13.0)
-                .color(theme.text_primary),
-        )
-        .fill(theme.btn_bg)
-        .stroke(Stroke::new(1.0_f32, theme.btn_border))
-        .corner_radius(CornerRadius::same(10))
-        .min_size(Vec2::new(0.0, 30.0)),
+        egui::Button::new(RichText::new(label).size(13.0).color(theme.text_primary))
+            .fill(theme.btn_bg)
+            .stroke(Stroke::new(1.0_f32, theme.btn_border))
+            .corner_radius(CornerRadius::same(10))
+            .min_size(Vec2::new(0.0, 30.0)),
     );
     if resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -597,11 +536,7 @@ pub fn oink_icon_button(
 }
 
 /// Subtle text button for quiet actions (e.g. Quit).
-pub fn oink_ghost_button(
-    ui: &mut egui::Ui,
-    label: &str,
-    color: Color32,
-) -> egui::Response {
+pub fn oink_ghost_button(ui: &mut egui::Ui, label: &str, color: Color32) -> egui::Response {
     let resp = ui.add(
         egui::Button::new(RichText::new(label).size(13.0).color(color))
             .frame(false)
@@ -643,10 +578,7 @@ pub fn draw_dashed_line(
     let mut shapes = Vec::new();
     while dist < total {
         let end = (dist + dash).min(total);
-        shapes.push(Shape::line_segment(
-            [a + dir * dist, a + dir * end],
-            stroke,
-        ));
+        shapes.push(Shape::line_segment([a + dir * dist, a + dir * end], stroke));
         dist += dash + gap;
     }
     painter.extend(shapes);
@@ -654,13 +586,7 @@ pub fn draw_dashed_line(
 
 /// Draws a dashed rounded-ish rectangle outline (used for the waiting Mac screen when disconnected).
 #[allow(dead_code)]
-pub fn draw_dashed_rect(
-    painter: &egui::Painter,
-    rect: Rect,
-    dash: f32,
-    gap: f32,
-    stroke: Stroke,
-) {
+pub fn draw_dashed_rect(painter: &egui::Painter, rect: Rect, dash: f32, gap: f32, stroke: Stroke) {
     let r = 6.0_f32;
     draw_dashed_line(
         painter,
