@@ -18,6 +18,20 @@ pub async fn host(
     update: impl Fn(mylink_core::DesktopGeometry),
     on_clipboard: impl Fn(String),
 ) -> Result<()> {
+    host_with_preview(channel, queue, batch, clip_rx, update, on_clipboard, |_| {}).await
+}
+
+#[cfg(any(windows, test))]
+pub async fn host_with_preview(
+    channel: WireChannel,
+    queue: &InputQueue,
+    batch: Duration,
+    clip_rx: mpsc::Receiver<WireMessage>,
+    update: impl Fn(mylink_core::DesktopGeometry),
+    on_clipboard: impl Fn(String),
+    on_preview: impl FnOnce(Vec<u8>),
+) -> Result<()> {
+    let mut preview = channel.supports_preview.then_some(on_preview);
     let (mut reader, mut writer) = channel.split();
     // Neither half is cancelled mid-frame unless the entire socket is dropped.
     let receive = async {
@@ -39,6 +53,13 @@ pub async fn host(
                 ClipboardText { text } => {
                     if text.len() <= MAX_CLIPBOARD_TEXT_BYTES {
                         on_clipboard(text);
+                    }
+                }
+                WallpaperPreview { jpeg } => {
+                    if let Some(deliver) = preview.take() {
+                        if !jpeg.is_empty() && jpeg.len() <= mylink_protocol::MAX_WALLPAPER_BYTES {
+                            deliver(jpeg);
+                        }
                     }
                 }
                 _ => bail!("unexpected receiver frame"),
@@ -243,6 +264,41 @@ mod tests {
         let (_tx, rx) = mpsc::channel(1);
         rx
     }
+    #[tokio::test]
+    async fn preview_is_negotiated_and_not_treated_as_clipboard() {
+        let listener = ReceiverListener::bind(0).unwrap();
+        let addrs = [([127, 0, 0, 1], listener.local_addr().unwrap().port()).into()];
+        let (host, mac) = tokio::join!(
+            mylink_net::connect_to_addresses(&addrs, "123456"),
+            listener.accept_host("123456", vec![])
+        );
+        let (host, mac) = (host.unwrap(), mac.unwrap());
+        assert!(mac.supports_preview && host.supports_preview);
+        let (tx, rx) = mpsc::channel(1);
+        let (done, received) = tokio::sync::oneshot::channel();
+        let out = InputQueue::default();
+        let input = InputQueue::default();
+        let exercise = async {
+            tx.send(WallpaperPreview {
+                jpeg: vec![1, 2, 3],
+            })
+            .await
+            .unwrap();
+            assert_eq!(
+                timeout(Duration::from_secs(2), received)
+                    .await
+                    .unwrap()
+                    .unwrap(),
+                vec![1, 2, 3]
+            );
+        };
+        tokio::select! {
+            result = host_with_preview(host,&out,Duration::ZERO,unused_clip(),|_|{},|_|panic!("clipboard changed"),|jpeg|done.send(jpeg).unwrap()) => panic!("{result:?}"),
+            result = receiver(mac,&input,LIVENESS,rx,|_|{}) => panic!("{result:?}"),
+            _ = exercise => {}
+        }
+    }
+
     #[tokio::test]
     async fn silent_host_expires_even_with_open_socket() {
         let (_host, mac) = pair().await;

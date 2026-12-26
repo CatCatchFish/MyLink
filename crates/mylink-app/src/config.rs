@@ -48,6 +48,7 @@ pub struct AppConfig {
     pub natural_scroll: bool,
     pub smooth_mode: SmoothMode,
     pub receiver_auto_start: bool,
+    pub share_wallpaper: bool,
 }
 
 impl Default for AppConfig {
@@ -73,6 +74,7 @@ impl Default for AppConfig {
             natural_scroll: false,
             smooth_mode: SmoothMode::Auto,
             receiver_auto_start: true,
+            share_wallpaper: true,
         }
     }
 }

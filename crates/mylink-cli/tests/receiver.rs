@@ -37,7 +37,23 @@ async fn receiver_survives_idle_and_session_replacement() {
         .spawn()
         .unwrap();
     eprintln!("receiver PID {:?}", child.id());
-    sleep(Duration::from_millis(500)).await;
+    // A cold start can take longer than 500 ms. Distinguish startup failure
+    // (for example, missing Accessibility permission) from a TCP refusal.
+    let log = dir.join("mylink-receiver.log");
+    timeout(Duration::from_secs(10), async {
+        loop {
+            let messages = std::fs::read_to_string(&log).unwrap_or_default();
+            if let Some(status) = child.try_wait().unwrap() {
+                panic!("receiver exited before listening ({status}): {messages}");
+            }
+            if messages.contains("listening on TCP port") {
+                break;
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("receiver did not start listening");
     let mut host = connect_to_receiver(addr, &pin).await.unwrap();
     for seq in 0..5 {
         ping(&mut host, seq).await;

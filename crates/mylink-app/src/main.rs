@@ -7,7 +7,10 @@ mod config;
 mod icon;
 #[cfg(windows)]
 mod layout_canvas;
+#[cfg(any(windows, test))]
+mod placement;
 mod ui_mac;
+mod wallpaper;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
@@ -61,7 +64,7 @@ impl TrayState {
         #[cfg(windows)]
         let primary_label = "暂停穿屏";
         #[cfg(not(windows))]
-        let primary_label = "停止等待";
+        let primary_label = "停止接收";
         let primary_item = MenuItem::new(primary_label, true, None);
 
         #[cfg(windows)]
@@ -267,6 +270,12 @@ fn win32_trigger_quit(hwnd: isize, tray_hwnd: isize) {
 }
 
 struct MyLinkDesktopApp {
+    #[cfg(target_os = "macos")]
+    awaiting_permission: bool,
+    #[cfg(target_os = "macos")]
+    pin_edit: String,
+    #[cfg(target_os = "macos")]
+    port_edit: u16,
     cfg: AppConfig,
     controller: Arc<ServiceController>,
     tray: Option<TrayState>,
@@ -289,6 +298,11 @@ impl MyLinkDesktopApp {
         install_cjk_fonts(&cc.egui_ctx);
 
         let cfg = AppConfig::load();
+        // Keep the generated pairing code stable even if no preference is edited.
+        #[cfg(target_os = "macos")]
+        if !AppConfig::config_path().exists() {
+            cfg.save();
+        }
         let theme = MacTheme::for_mode(cfg.dark_mode);
         theme.apply_egui_visuals(&cc.egui_ctx);
 
@@ -317,6 +331,13 @@ impl MyLinkDesktopApp {
         let brand_icon = icon::load_brand_texture(&cc.egui_ctx);
         let applied_dark_mode = cfg.dark_mode;
         let mut app = Self {
+            #[cfg(target_os = "macos")]
+            awaiting_permission: cfg.receiver_auto_start
+                && !mylink_input::macos::is_accessibility_trusted(),
+            #[cfg(target_os = "macos")]
+            pin_edit: cfg.receiver_pin.clone(),
+            #[cfg(target_os = "macos")]
+            port_edit: cfg.listen_port,
             cfg,
             controller,
             tray,
@@ -373,6 +394,7 @@ impl MyLinkDesktopApp {
         }
     }
 
+    #[cfg(target_os = "macos")]
     fn set_notice(&mut self, msg: impl Into<String>) {
         self.ui_notice = Some((msg.into(), Instant::now()));
     }
@@ -407,6 +429,7 @@ impl MyLinkDesktopApp {
                 }
                 TrayAction::TogglePrimaryAction => {
                     if !self.controller.is_running() {
+                        self.ui_error = None;
                         if let Err(e) = self.controller.start(self.cfg.clone()) {
                             self.ui_error = Some(format!("{e:#}"));
                             self.hidden_to_tray = false;
@@ -462,6 +485,17 @@ impl eframe::App for MyLinkDesktopApp {
 
         self.flush_save(false);
         let snap = self.controller.snapshot();
+        #[cfg(target_os = "macos")]
+        if self.awaiting_permission && snap.accessibility_trusted {
+            self.awaiting_permission = false;
+            if self.cfg.receiver_auto_start && !snap.running {
+                self.ui_error = self
+                    .controller
+                    .start(self.cfg.clone())
+                    .err()
+                    .map(|e| format!("{e:#}"));
+            }
+        }
 
         if let Some(tray) = &mut self.tray {
             let tooltip = if snap.connected {
@@ -481,24 +515,23 @@ impl eframe::App for MyLinkDesktopApp {
             };
             #[cfg(not(windows))]
             let primary_label = if snap.running {
-                "停止等待"
+                "停止接收"
             } else {
-                "开始等待连接"
+                "启动接收"
             };
             tray.sync_status(snap.connected, &tooltip, primary_label);
         }
 
         if self.hidden_to_tray {
+            ctx.request_repaint_after(Duration::from_secs(2));
             return;
         }
 
-        // Smooth animation refresh while searching; gentle heartbeat refresh otherwise
-        let refresh = if snap.running && !snap.connected {
-            Duration::from_millis(60)
+        ctx.request_repaint_after(Duration::from_millis(if snap.connected {
+            500
         } else {
-            Duration::from_millis(350)
-        };
-        ctx.request_repaint_after(refresh);
+            800
+        }));
 
         // Clean single-line top navigation bar
         egui::TopBottomPanel::top("oink_topbar")
@@ -528,6 +561,23 @@ impl eframe::App for MyLinkDesktopApp {
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
+                        if let Some(err) = self.ui_error.as_deref().or(snap.last_error.as_deref()) {
+                            egui::Frame::NONE
+                                .fill(theme.red_soft)
+                                .corner_radius(12)
+                                .inner_margin(12)
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    let message = friendly_error(err);
+                                    ui.label(RichText::new(&message).size(13.0).color(theme.red));
+                                    if message != err {
+                                        ui.collapsing("技术详情", |ui| {
+                                            ui.label(err);
+                                        });
+                                    }
+                                });
+                            ui.add_space(10.0);
+                        }
                         #[cfg(windows)]
                         match self.page {
                             TopPage::Home => self.render_windows_home(ui, &theme, &snap),
@@ -550,29 +600,11 @@ impl eframe::App for MyLinkDesktopApp {
                                     .inner_margin(egui::Margin::symmetric(14, 9))
                                     .show(ui, |ui| {
                                         ui.set_width(ui.available_width());
-                                        ui.label(
-                                            RichText::new(msg).size(13.0).color(theme.green),
-                                        );
+                                        ui.label(RichText::new(msg).size(13.0).color(theme.green));
                                     });
                             }
                         }
 
-                        if let Some(err) = self.ui_error.as_deref().or(snap.last_error.as_deref()) {
-                            ui.add_space(10.0);
-                            egui::Frame::NONE
-                                .fill(theme.red_soft)
-                                .stroke(Stroke::new(1.0_f32, theme.red_border))
-                                .corner_radius(CornerRadius::same(12))
-                                .inner_margin(egui::Margin::symmetric(14, 9))
-                                .show(ui, |ui| {
-                                    ui.set_width(ui.available_width());
-                                    ui.label(
-                                        RichText::new(friendly_error(err))
-                                            .size(12.5)
-                                            .color(theme.red),
-                                    );
-                                });
-                        }
                         ui.add_space(6.0);
                     });
             });
@@ -589,10 +621,7 @@ impl MyLinkDesktopApp {
     fn render_topbar(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, theme: &MacTheme) {
         ui.horizontal(|ui| {
             // Left: unified MyLink squircle brand icon + wordmark
-            ui.add(
-                egui::Image::new(&self.brand_icon)
-                    .fit_to_exact_size(Vec2::new(32.0, 32.0)),
-            );
+            ui.add(egui::Image::new(&self.brand_icon).fit_to_exact_size(Vec2::new(32.0, 32.0)));
             ui.add_space(2.0);
             ui.label(
                 RichText::new("MyLink")
@@ -689,14 +718,12 @@ impl MyLinkDesktopApp {
         });
     }
 
-    #[cfg(windows)]
-    fn render_windows_home(
+    fn render_connection(
         &mut self,
         ui: &mut egui::Ui,
         theme: &MacTheme,
         snap: &backend::StatusSnapshot,
     ) {
-        let time_sec = ui.input(|i| i.time);
         let mood = if snap.connected && snap.paused {
             LinkMood::Paused
         } else if snap.connected {
@@ -706,103 +733,125 @@ impl MyLinkDesktopApp {
         } else {
             LinkMood::Idle
         };
-
-        let edge_cn = match self.cfg.mac_edge {
-            mylink_core::EdgeSide::Left => "左侧",
-            mylink_core::EdgeSide::Right => "右侧",
-            mylink_core::EdgeSide::Top => "顶部",
-            mylink_core::EdgeSide::Bottom => "底部",
+        let role = if cfg!(windows) {
+            "Windows 主控端"
+        } else {
+            "Mac 接收端"
         };
-
-        // 1. Friendly status & guidance banner (always helpful when disconnected!)
-        let (headline, subline) = match mood {
-            LinkMood::Connected => {
-                let who = if snap.remote_focus {
-                    "当前正在操作 Mac"
+        let (title, color) = match mood {
+            LinkMood::Connected => (format!("已连接 {}", snap.peer_name), theme.green),
+            LinkMood::Paused => ("穿屏已暂停".into(), theme.amber),
+            LinkMood::Searching if cfg!(windows) => (
+                if snap.last_error.is_some() {
+                    "正在重试连接"
                 } else {
-                    "当前正在操作 Windows"
-                };
-                (
-                    format!("已连上 {}", snap.peer_name),
-                    format!("鼠标滑过屏幕{edge_cn}边缘就能切过去 · {who}"),
-                )
-            }
-            LinkMood::Paused => (
-                format!("已暂停穿屏（仍与 {} 保持连接）", snap.peer_name),
-                "点右侧「继续」就能马上恢复跨屏使用".to_string(),
-            ),
-            LinkMood::Searching => (
-                "正在寻找你的 Mac...".to_string(),
-                "请确认两台电脑在同一个 Wi-Fi，且 Mac 端已打开 MyLink".to_string(),
-            ),
-            LinkMood::Idle => {
-                if self.cfg.pin.trim().len() < 6 {
-                    (
-                        "还没连上 Mac".to_string(),
-                        "先在 Mac 上打开 MyLink，把 6 位配对码填到下面就能用啦".to_string(),
-                    )
-                } else {
-                    (
-                        "准备好了，还没开始连接".to_string(),
-                        format!("点下方「开始连接」，之后滑过屏幕{edge_cn}即可控制 Mac"),
-                    )
+                    "正在连接 Mac"
                 }
-            }
+                .into(),
+                theme.amber,
+            ),
+            LinkMood::Searching => ("等待 Windows 连接".into(), theme.green),
+            LinkMood::Idle => (
+                if cfg!(windows) {
+                    "尚未连接"
+                } else {
+                    "接收端未启动"
+                }
+                .into(),
+                theme.text_secondary,
+            ),
         };
-
+        let detail = if snap.connected {
+            let t = snap
+                .connected_since
+                .map(|s| s.elapsed().as_secs())
+                .unwrap_or(0);
+            format!(
+                "{}   ·   {:02}:{:02}:{:02}",
+                snap.peer_addr,
+                t / 3600,
+                t / 60 % 60,
+                t % 60
+            )
+        } else if snap.running {
+            if let Some(port) = snap.listen_port {
+                format!("正在监听 TCP {port}   ·   TLS 1.3")
+            } else {
+                snap.status_text.clone()
+            }
+        } else if cfg!(windows) {
+            "输入 Mac 上的配对码后连接".into()
+        } else {
+            "启动接收后，Windows 才能连接这台 Mac".into()
+        };
         ui_mac::oink_card(ui, theme, None, |ui| {
             ui.horizontal(|ui| {
-                let (ill_rect, _) = ui.allocate_exact_size(Vec2::new(60.0, 44.0), Sense::hover());
-                ui_mac::draw_link_companion(ui.painter(), ill_rect, theme, mood, time_sec);
-                ui.add_space(4.0);
+                let (rect, _) = ui.allocate_exact_size(Vec2::new(62.0, 46.0), Sense::hover());
+                ui_mac::draw_link_companion(ui.painter(), rect, theme, mood, ui.input(|i| i.time));
+                ui.add_space(5.0);
+                let width = ui.available_width()
+                    - if cfg!(windows) && snap.connected {
+                        94.0
+                    } else {
+                        2.0
+                    };
                 ui.vertical(|ui| {
-                    ui.label(
-                        RichText::new(&headline)
-                            .size(16.0)
-                            .strong()
-                            .color(theme.text_primary),
-                    );
-                    ui.add_space(2.0);
-                    ui.label(
-                        RichText::new(&subline)
-                            .size(12.5)
-                            .color(theme.text_secondary),
-                    );
+                    ui.set_width(width);
+                    ui.label(RichText::new(title).size(17.0).strong().color(color));
+                    ui.label(RichText::new(detail).size(12.5).color(theme.text_secondary));
                 });
-
-                if snap.running {
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if snap.connected {
-                            let pause_lbl = if snap.paused { "继续" } else { "暂停" };
-                            if ui_mac::oink_soft_button(ui, theme, pause_lbl).clicked() {
-                                self.controller.set_paused(!snap.paused);
-                            }
-                        }
-                    });
+                #[cfg(windows)]
+                if snap.connected
+                    && ui_mac::oink_soft_button(
+                        ui,
+                        theme,
+                        if snap.paused {
+                            "恢复穿屏"
+                        } else {
+                            "暂停穿屏"
+                        },
+                    )
+                    .clicked()
+                {
+                    self.controller.set_paused(!snap.paused);
                 }
             });
+            ui_mac::oink_divider(ui, theme);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(role).size(12.0).color(theme.text_secondary));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(
+                        RichText::new(format!("本次运行断开 {} 次", snap.disconnects))
+                            .size(12.0)
+                            .color(if snap.disconnects > 0 {
+                                theme.amber
+                            } else {
+                                theme.text_secondary
+                            }),
+                    );
+                    #[cfg(windows)]
+                    if snap.connected {
+                        ui.label(if snap.remote_focus {
+                            "控制 Mac"
+                        } else {
+                            "控制 Windows"
+                        });
+                    }
+                });
+            });
         });
-
         ui.add_space(12.0);
+    }
 
-        // 2. Cozy drag-and-drop screen arrangement stage
-        ui_mac::oink_card(ui, theme, Some("桌面摆放"), |ui| {
-            let changed = layout_canvas::show_layout_canvas(
-                ui,
-                theme,
-                &mut self.canvas,
-                snap,
-                &mut self.cfg.mac_edge,
-                &mut self.cfg.edge_offset,
-            );
-            if changed {
-                self.mark_dirty();
-            }
-        });
-
-        ui.add_space(12.0);
-
-        // 3. One-row pairing bar + clipboard toggle
+    #[cfg(windows)]
+    fn render_windows_home(
+        &mut self,
+        ui: &mut egui::Ui,
+        theme: &MacTheme,
+        snap: &backend::StatusSnapshot,
+    ) {
+        self.render_connection(ui, theme, snap);
+        // Keep pairing controls above the layout editor.
         ui_mac::oink_card(ui, theme, None, |ui| {
             ui.horizontal(|ui| {
                 ui.label(
@@ -825,7 +874,11 @@ impl MyLinkDesktopApp {
 
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if snap.running {
-                        let stop_lbl = if snap.connected { "断开连接" } else { "取消连接" };
+                        let stop_lbl = if snap.connected {
+                            "断开连接"
+                        } else {
+                            "取消连接"
+                        };
                         if ui_mac::oink_primary_button(ui, stop_lbl, theme.red, 98.0).clicked() {
                             self.controller.stop();
                             self.ui_error = None;
@@ -842,13 +895,41 @@ impl MyLinkDesktopApp {
                 });
             });
 
+            if !snap.connected {
+                ui_mac::oink_divider(ui, theme);
+                ui.horizontal(|ui| {
+                    ui.label("直连地址");
+                    if ui
+                        .add(
+                            egui::TextEdit::singleline(&mut self.cfg.peer)
+                                .hint_text("留空自动发现，或填写 IP:端口")
+                                .desired_width((ui.available_width() - 110.0).max(136.0))
+                                .margin(Vec2::new(8.0, 6.0)),
+                        )
+                        .changed()
+                    {
+                        self.mark_dirty();
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if snap.running && ui_mac::oink_soft_button(ui, theme, "立即重试").clicked()
+                        {
+                            self.flush_save(true);
+                            self.ui_error = self
+                                .controller
+                                .start(self.cfg.clone())
+                                .err()
+                                .map(|e| format!("{e:#}"));
+                        }
+                    });
+                });
+            }
             ui_mac::oink_divider(ui, theme);
 
             ui_mac::oink_row(
                 ui,
                 theme,
-                "双向剪切板互通",
-                Some("一边复制文字，另一台电脑直接就能粘贴"),
+                "共享剪贴板",
+                Some("在两台电脑间同步复制的文本"),
                 |ui| {
                     if ui_mac::oink_switch(ui, theme, &mut self.cfg.clipboard_sync) {
                         self.mark_dirty();
@@ -856,6 +937,23 @@ impl MyLinkDesktopApp {
                 },
             );
         });
+        ui.add_space(12.0);
+
+        ui_mac::oink_card(ui, theme, Some("屏幕布局"), |ui| {
+            let changed = layout_canvas::show_layout_canvas(
+                ui,
+                theme,
+                &mut self.canvas,
+                snap,
+                &mut self.cfg.mac_edge,
+                &mut self.cfg.edge_offset,
+            );
+            if changed {
+                self.mark_dirty();
+            }
+        });
+
+        ui.add_space(12.0);
     }
 
     #[cfg(windows)]
@@ -863,7 +961,7 @@ impl MyLinkDesktopApp {
         &mut self,
         ui: &mut egui::Ui,
         theme: &MacTheme,
-        snap: &backend::StatusSnapshot,
+        _snap: &backend::StatusSnapshot,
     ) {
         ui_mac::oink_card(ui, theme, Some("日常手感"), |ui| {
             ui_mac::oink_row(
@@ -975,36 +1073,6 @@ impl MyLinkDesktopApp {
                 ui_mac::oink_row(
                     ui,
                     theme,
-                    "手动指定 Mac 地址",
-                    Some("自动找不到 Mac 时再填，如 192.168.1.50:24800"),
-                    |ui| {
-                        if snap.running
-                            && ui_mac::oink_soft_button(ui, theme, "重连").clicked()
-                        {
-                            self.flush_save(true);
-                            self.ui_error = None;
-                            if let Err(e) = self.controller.start(self.cfg.clone()) {
-                                self.ui_error = Some(format!("{e:#}"));
-                            } else {
-                                self.set_notice("已按新地址重新连接");
-                            }
-                        }
-                        let resp = ui.add(
-                            egui::TextEdit::singleline(&mut self.cfg.peer)
-                                .hint_text("留空自动发现")
-                                .desired_width(168.0),
-                        );
-                        if resp.changed() {
-                            self.mark_dirty();
-                        }
-                    },
-                );
-
-                ui_mac::oink_divider(ui, theme);
-
-                ui_mac::oink_row(
-                    ui,
-                    theme,
                     "边缘防误触阻力",
                     Some("鼠标轻碰边缘不容易误穿屏"),
                     |ui| {
@@ -1061,40 +1129,21 @@ impl MyLinkDesktopApp {
         theme: &MacTheme,
         snap: &backend::StatusSnapshot,
     ) {
-        let time_sec = ui.input(|i| i.time);
-        let mood = if snap.connected {
-            LinkMood::Connected
-        } else if snap.running {
-            LinkMood::Searching
-        } else {
-            LinkMood::Idle
-        };
-
-        // Accessibility gentle helper card if not yet granted
+        self.render_connection(ui, theme, snap);
         if !snap.accessibility_trusted {
             egui::Frame::NONE
                 .fill(theme.amber_soft)
-                .stroke(Stroke::new(1.0_f32, theme.amber_border))
-                .corner_radius(CornerRadius::same(16))
-                .inner_margin(egui::Margin::symmetric(16, 12))
+                .corner_radius(12)
+                .inner_margin(12)
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.horizontal(|ui| {
-                        ui.vertical(|ui| {
-                            ui.label(
-                                RichText::new("差一步就能用啦 · 需要开启「辅助功能」")
-                                    .size(13.5)
-                                    .strong()
-                                    .color(theme.amber),
-                            );
-                            ui.label(
-                                RichText::new("在 系统设置 → 隐私与安全性 → 辅助功能 勾选 MyLink 即可")
-                                    .size(12.0)
-                                    .color(theme.text_secondary),
-                            );
-                        });
+                        ui.label(
+                            RichText::new("请在「辅助功能」中允许 MyLink 控制键鼠")
+                                .color(theme.amber),
+                        );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if ui_mac::oink_soft_button(ui, theme, "去开启").clicked() {
+                            if ui_mac::oink_soft_button(ui, theme, "打开设置").clicked() {
                                 backend::open_accessibility_settings();
                             }
                         });
@@ -1102,128 +1151,97 @@ impl MyLinkDesktopApp {
                 });
             ui.add_space(12.0);
         }
-
-        // 1. Friendly status & guidance card
-        let (headline, subline) = match mood {
-            LinkMood::Connected => (
-                format!("已连上 {}", snap.peer_name),
-                "Windows 键鼠和双向剪切板都已经就绪啦".to_string(),
-            ),
-            LinkMood::Searching => (
-                "正在等 Windows 来连接...".to_string(),
-                "把下面的 6 位配对码填到 Windows 上，两台电脑连同一 Wi-Fi 即可".to_string(),
-            ),
-            _ => (
-                "还没开始等待连接".to_string(),
-                "点下方「开始等待连接」，再在 Windows 上输入配对码就能连上".to_string(),
-            ),
-        };
-
-        ui_mac::oink_card(ui, theme, None, |ui| {
-            ui.horizontal(|ui| {
-                let (ill_rect, _) = ui.allocate_exact_size(Vec2::new(60.0, 44.0), Sense::hover());
-                ui_mac::draw_link_companion(ui.painter(), ill_rect, theme, mood, time_sec);
-                ui.add_space(4.0);
-                ui.vertical(|ui| {
-                    ui.label(
-                        RichText::new(&headline)
-                            .size(16.0)
-                            .strong()
-                            .color(theme.text_primary),
-                    );
-                    ui.add_space(2.0);
-                    ui.label(
-                        RichText::new(&subline)
-                            .size(12.5)
-                            .color(theme.text_secondary),
-                    );
-                });
-            });
-        });
-
-        ui.add_space(12.0);
-
-        // 2. Warm centered Pairing PIN showcase card
-        ui_mac::oink_card(ui, theme, Some("给 Windows 的配对码"), |ui| {
-            let spaced_pin = self
-                .cfg
-                .receiver_pin
-                .chars()
-                .map(|c| c.to_string())
-                .collect::<Vec<_>>()
-                .join(" ");
+        ui_mac::oink_card(ui, theme, Some("连接到 Windows"), |ui| {
             egui::Frame::NONE
-                .fill(theme.soft_bg)
-                .stroke(Stroke::new(1.0_f32, theme.soft_border))
-                .corner_radius(CornerRadius::same(14))
-                .inner_margin(egui::Margin::symmetric(16, 16))
+                .fill(theme.accent_soft)
+                .corner_radius(12)
+                .inner_margin(egui::Margin::symmetric(14, 12))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    ui.vertical_centered(|ui| {
-                        ui.label(
-                            RichText::new(&spaced_pin)
-                                .size(26.0)
-                                .strong()
-                                .monospace()
-                                .color(theme.accent),
-                        );
-                        ui.add_space(8.0);
-                        ui.horizontal(|ui| {
-                            let avail = ui.available_width();
-                            ui.add_space(((avail - 168.0) * 0.5).max(0.0));
+                    ui.horizontal(|ui| {
+                        ui.vertical(|ui| {
+                            ui.set_width((ui.available_width() - 165.0).max(100.0));
+                            ui.label(
+                                RichText::new("配对码")
+                                    .size(12.0)
+                                    .color(theme.text_secondary),
+                            );
+                            let pin = &self.cfg.receiver_pin;
+                            let display = if pin.len() == 6 && pin.is_ascii() {
+                                format!("{} {}", &pin[..3], &pin[3..])
+                            } else {
+                                pin.clone()
+                            };
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(display)
+                                        .monospace()
+                                        .size(26.0)
+                                        .strong()
+                                        .color(theme.text_primary),
+                                )
+                                .truncate(),
+                            )
+                            .on_hover_text(pin);
+                        });
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if ui_mac::oink_soft_button(ui, theme, "复制配对码").clicked() {
                                 ui.ctx().copy_text(self.cfg.receiver_pin.clone());
                                 self.set_notice("配对码已复制");
                             }
-                            if ui_mac::oink_soft_button(ui, theme, "换一个").clicked() {
-                                self.cfg.receiver_pin = config::generate_pin();
-                                self.mark_dirty();
-                                if snap.running {
-                                    self.flush_save(true);
-                                    let _ = self.controller.start(self.cfg.clone());
-                                }
-                                self.set_notice("已换好新的配对码");
+                            if ui_mac::oink_ghost_button(ui, "更换", theme.text_secondary)
+                                .on_hover_text("更换后需要重新配对")
+                                .clicked()
+                            {
+                                let mut next = self.cfg.clone();
+                                next.receiver_pin = config::generate_pin();
+                                self.apply_receiver(next, snap.running);
                             }
                         });
                     });
                 });
-
-            ui.add_space(10.0);
-
-            let addr_text = snap
-                .local_ips
-                .first()
-                .map(|ip| format!("{ip}:{}", self.cfg.listen_port))
-                .unwrap_or_else(|| format!("端口 {}", self.cfg.listen_port));
-            ui_mac::oink_row(
-                ui,
-                theme,
-                "本机局域网地址",
-                Some("正常会自动发现，连不上时可复制填到 Windows"),
-                |ui| {
-                    if ui_mac::oink_soft_button(ui, theme, "复制").clicked() {
-                        ui.ctx().copy_text(addr_text.clone());
-                        self.set_notice("本机地址已复制");
-                    }
+            ui_mac::oink_divider(ui, theme);
+            let addr = format!(
+                "{}:{}",
+                snap.local_ips
+                    .first()
+                    .map(String::as_str)
+                    .unwrap_or("127.0.0.1"),
+                snap.listen_port.unwrap_or(self.cfg.listen_port)
+            );
+            ui.horizontal(|ui| {
+                let width = (ui.available_width() - 110.0).max(150.0);
+                ui.vertical(|ui| {
+                    ui.set_width(width);
                     ui.label(
-                        RichText::new(&addr_text)
-                            .size(12.5)
-                            .monospace()
+                        RichText::new("本机局域网地址")
+                            .size(12.0)
                             .color(theme.text_secondary),
                     );
-                },
-            );
+                    ui.label(
+                        RichText::new(&addr)
+                            .monospace()
+                            .size(16.0)
+                            .strong()
+                            .color(theme.text_primary),
+                    );
+                });
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui_mac::oink_soft_button(ui, theme, "复制地址").clicked() {
+                        ui.ctx().copy_text(addr.clone());
+                        self.set_notice("直连地址已复制");
+                    }
+                });
+            });
         });
-
         ui.add_space(12.0);
 
-        // 3. Action bar + Clipboard sync switch
         ui_mac::oink_card(ui, theme, None, |ui| {
             ui_mac::oink_row(
                 ui,
                 theme,
-                "双向剪切板互通",
-                Some("一边复制文字，另一台电脑直接就能粘贴"),
+                "共享剪贴板",
+                Some("在两台电脑间同步复制的文本"),
                 |ui| {
                     if ui_mac::oink_switch(ui, theme, &mut self.cfg.clipboard_sync) {
                         self.mark_dirty();
@@ -1242,12 +1260,12 @@ impl MyLinkDesktopApp {
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if snap.running {
-                        if ui_mac::oink_primary_button(ui, "停止等待", theme.red, 110.0).clicked()
+                        if ui_mac::oink_primary_button(ui, "停止接收", theme.red, 110.0).clicked()
                         {
                             self.controller.stop();
                             self.ui_error = None;
                         }
-                    } else if ui_mac::oink_primary_button(ui, "开始等待连接", theme.accent, 118.0)
+                    } else if ui_mac::oink_primary_button(ui, "启动接收", theme.accent, 118.0)
                         .clicked()
                     {
                         self.flush_save(true);
@@ -1269,6 +1287,7 @@ impl MyLinkDesktopApp {
         snap: &backend::StatusSnapshot,
     ) {
         let mut restart_needed = false;
+        let mut next = self.cfg.clone();
 
         ui_mac::oink_card(ui, theme, Some("日常手感"), |ui| {
             ui_mac::oink_row(
@@ -1277,8 +1296,7 @@ impl MyLinkDesktopApp {
                 "自然滚动",
                 Some("按 macOS 触控板习惯反转鼠标滚轮方向"),
                 |ui| {
-                    if ui_mac::oink_switch(ui, theme, &mut self.cfg.natural_scroll) {
-                        self.mark_dirty();
+                    if ui_mac::oink_switch(ui, theme, &mut next.natural_scroll) {
                         restart_needed = true;
                     }
                 },
@@ -1292,7 +1310,7 @@ impl MyLinkDesktopApp {
                 Off,
                 Fixed,
             }
-            let mut choice = match self.cfg.smooth_mode {
+            let mut choice = match next.smooth_mode {
                 config::SmoothMode::Auto => SmoothChoice::Auto,
                 config::SmoothMode::Off => SmoothChoice::Off,
                 config::SmoothMode::Fixed(_) => SmoothChoice::Fixed,
@@ -1301,44 +1319,64 @@ impl MyLinkDesktopApp {
                 ui,
                 theme,
                 "指针顺滑模式",
-                Some("推荐自动 120Hz，无线网络下移动更丝滑"),
+                Some("自动适应网络波动"),
                 |ui| {
                     if ui_mac::oink_segmented(
                         ui,
                         theme,
                         &mut choice,
                         &[
-                            (SmoothChoice::Auto, "自动丝滑"),
+                            (SmoothChoice::Auto, "自动"),
                             (SmoothChoice::Off, "直通"),
                             (SmoothChoice::Fixed, "自定义"),
                         ],
                     ) {
-                        self.cfg.smooth_mode = match choice {
+                        next.smooth_mode = match choice {
                             SmoothChoice::Auto => config::SmoothMode::Auto,
                             SmoothChoice::Off => config::SmoothMode::Off,
                             SmoothChoice::Fixed => config::SmoothMode::Fixed(80),
                         };
-                        self.mark_dirty();
                         restart_needed = true;
                     }
                 },
             );
 
-            if let config::SmoothMode::Fixed(ref mut ms) = self.cfg.smooth_mode {
+            if let config::SmoothMode::Fixed(mut ms) = next.smooth_mode {
+                let mut changed = false;
                 ui_mac::oink_divider(ui, theme);
                 ui_mac::oink_row(ui, theme, "平滑窗口", None, |ui| {
-                    if ui_mac::oink_slider(ui, egui::Slider::new(ms, 16..=120).suffix(" ms"))
-                        .changed()
-                    {
-                        self.mark_dirty();
-                        restart_needed = true;
-                    }
+                    let response =
+                        ui_mac::oink_slider(ui, egui::Slider::new(&mut ms, 16..=120).suffix(" ms"));
+                    changed = response.changed() || response.drag_stopped();
+                    restart_needed |=
+                        response.drag_stopped() || (response.changed() && !response.dragged());
                 });
+                if changed {
+                    next.smooth_mode = config::SmoothMode::Fixed(ms);
+                    if !restart_needed {
+                        self.cfg.smooth_mode = next.smooth_mode;
+                        self.mark_dirty();
+                    }
+                }
             }
         });
 
         ui.add_space(12.0);
 
+        ui_mac::oink_card(ui, theme, Some("屏幕预览"), |ui| {
+            ui_mac::oink_row(
+                ui,
+                theme,
+                "向已配对的 Windows 共享壁纸",
+                Some("仅发送主屏壁纸缩略图。更改后需重新连接。"),
+                |ui| {
+                    if ui_mac::oink_switch(ui, theme, &mut next.share_wallpaper) {
+                        restart_needed = true;
+                    }
+                },
+            );
+        });
+        ui.add_space(12.0);
         ui_mac::oink_card(ui, theme, Some("启动与菜单栏"), |ui| {
             ui_mac::oink_row(
                 ui,
@@ -1367,50 +1405,93 @@ impl MyLinkDesktopApp {
             if self.show_advanced {
                 ui_mac::oink_divider(ui, theme);
                 ui_mac::oink_row(ui, theme, "自定义配对码", None, |ui| {
-                    if ui
-                        .add(
-                            egui::TextEdit::singleline(&mut self.cfg.receiver_pin)
-                                .desired_width(140.0),
-                        )
-                        .changed()
-                    {
-                        self.mark_dirty();
-                        restart_needed = true;
-                    }
+                    ui.add(egui::TextEdit::singleline(&mut self.pin_edit).desired_width(150.0));
                 });
                 ui_mac::oink_divider(ui, theme);
                 ui_mac::oink_row(ui, theme, "监听端口", None, |ui| {
-                    let mut port_val = self.cfg.listen_port as u32;
-                    if ui
-                        .add(egui::DragValue::new(&mut port_val).range(1024..=65535))
-                        .changed()
-                    {
-                        self.cfg.listen_port = port_val as u16;
-                        self.mark_dirty();
-                        restart_needed = true;
-                    }
+                    ui.add(egui::DragValue::new(&mut self.port_edit).range(1024..=65535));
+                });
+                ui_mac::oink_divider(ui, theme);
+                ui.horizontal(|ui| {
+                    ui.label(if snap.running {
+                        "应用更改将断开当前连接"
+                    } else {
+                        "用于下次启动"
+                    });
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let changed = self.pin_edit != self.cfg.receiver_pin
+                            || self.port_edit != self.cfg.listen_port;
+                        ui.add_enabled_ui(changed, |ui| {
+                            if ui_mac::oink_primary_button(ui, "应用更改", theme.accent, 92.0)
+                                .clicked()
+                            {
+                                let mut next = self.cfg.clone();
+                                next.receiver_pin = self.pin_edit.trim().to_string();
+                                next.listen_port = self.port_edit;
+                                self.apply_receiver(next, snap.running);
+                            }
+                        });
+                    });
                 });
             }
         });
-
-        if restart_needed && snap.running {
-            self.flush_save(true);
-            let _ = self.controller.start(self.cfg.clone());
-            self.set_notice("新设置已经生效");
+        if restart_needed {
+            self.apply_receiver(next, snap.running);
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn apply_receiver(&mut self, next: AppConfig, running: bool) {
+        self.ui_notice = None;
+        if next.receiver_pin != self.cfg.receiver_pin && next.receiver_pin.chars().count() < 6 {
+            self.ui_error = Some("配对码至少需要 6 个字符".into());
+            return;
+        }
+        if running {
+            if let Err(err) = self.controller.start(next.clone()) {
+                self.ui_error = Some(format!("{err:#}"));
+                return;
+            }
+        }
+        self.ui_error = None;
+        if next.receiver_pin != self.cfg.receiver_pin || next.listen_port != self.cfg.listen_port {
+            self.pin_edit = next.receiver_pin.clone();
+            self.port_edit = next.listen_port;
+        }
+        self.cfg = next;
+        self.mark_dirty();
+        self.flush_save(true);
+        self.set_notice("设置已保存");
     }
 }
 
-/// Turns raw network errors into warm, plain-language tips for everyday users.
 fn friendly_error(raw: &str) -> String {
-    if raw.contains("no MyLink receiver discovered") || raw.contains("mDNS") {
-        "暂时没在局域网里找到 Mac：请确认 Mac 端已经点「开始等待连接」，或者在「偏好 → 更多选项」里手动填一下 Mac 的 IP 地址。".into()
-    } else if raw.contains("invalid PIN") || raw.contains("mutual authentication") {
-        "配对码不太对哦，请核对一下 Mac 上显示的 6 位数字。".into()
-    } else if raw.contains("timed out") || raw.contains("refused") {
-        "暂时连不上 Mac：请确认两台电脑在同一个 Wi-Fi，且 Mac 端正在运行 MyLink。".into()
+    let text = raw.to_lowercase();
+    let has = |keys: &[&str]| keys.iter().any(|key| text.contains(key));
+    if has(&["invalid pin", "wrong pin", "mutual authentication"]) {
+        "配对验证失败，请核对两端的配对码。".into()
+    } else if has(&["already in use", "os error 48)", "os error 10048"]) {
+        "端口已被占用。请关闭其他 MyLink 实例，或在偏好中更换端口。".into()
+    } else if has(&["refused", "os error 10061", "os error 61)", "拒绝连接"]) {
+        "Mac 拒绝了连接。请确认接收端显示“等待 Windows 连接”，并核对直连地址和端口。".into()
+    } else if has(&["heartbeat expired", "no pong"]) {
+        "心跳超时，连接已断开。请检查两台设备是否休眠或切换了网络。".into()
+    } else if has(&[
+        "reset by peer",
+        "early eof",
+        "close_notify",
+        "broken pipe",
+        "os error 10054",
+    ]) {
+        "连接已中断。请确认对端仍在运行，并检查网络。".into()
+    } else if has(&["mdns", "no mylink receiver"]) {
+        "未发现 Mac。请在下方填入 Mac 上的直连地址，再重新连接。".into()
+    } else if has(&["version mismatch", "incompatible protocol"]) {
+        "两端协议版本不同，请更新至同一版本。".into()
+    } else if has(&["timeout", "timed out", "deadline has elapsed"]) {
+        "连接超时，请检查局域网、目标地址和防火墙设置。".into()
     } else {
-        format!("小提示：{raw}")
+        raw.to_owned()
     }
 }
 
@@ -1455,7 +1536,7 @@ fn install_cjk_fonts(ctx: &egui::Context) {
     }
 }
 
-/// Lazily writes only serious (`ERROR`) log entries to `mylink-error.log` inside
+/// Lazily writes network warnings and application errors to `mylink-error.log` inside
 /// the app config directory, capping file size at 256 KiB. Zero disk writes occur
 /// during normal operation.
 fn init_error_logging() {
@@ -1503,8 +1584,9 @@ fn init_error_logging() {
     let _ = tracing_subscriber::fmt()
         .with_ansi(false)
         .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("error")),
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
+                tracing_subscriber::EnvFilter::new("error,mylink_app=warn,mylink_net=warn")
+            }),
         )
         .with_writer(move || LazyErrorFileWriter {
             path: log_path.clone(),
@@ -1514,17 +1596,24 @@ fn init_error_logging() {
 
 fn main() -> eframe::Result<()> {
     init_error_logging();
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        if let Some(location) = info.location() {
+            tracing::error!("Unhandled panic at {location}");
+        }
+        previous(info);
+    }));
 
     #[cfg(windows)]
-    let size = [548.0, 588.0];
+    let size = [700.0, 778.0];
     #[cfg(not(windows))]
-    let size = [496.0, 520.0];
+    let size = [552.0, 610.0];
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("MyLink")
             .with_inner_size(size)
-            .with_min_inner_size([460.0, 480.0])
+            .with_min_inner_size([500.0, 480.0])
             .with_icon(icon::egui_icon(true)),
         ..Default::default()
     };
@@ -1537,4 +1626,13 @@ fn main() -> eframe::Result<()> {
             Err(e) => Err(e.into()),
         }),
     )
+}
+
+#[test]
+fn distinguish_localized_refusals_from_pairing_and_timeouts() {
+    assert!(friendly_error("目标计算机积极拒绝 (os error 10061)").contains("拒绝"));
+    assert!(friendly_error("Connection refused (os error 61)").contains("拒绝"));
+    assert!(friendly_error("Address already in use (os error 48)").contains("占用"));
+    assert!(friendly_error("receiver rejected connection: invalid PIN / secret").contains("配对"));
+    assert!(friendly_error("host heartbeat expired").contains("心跳"));
 }

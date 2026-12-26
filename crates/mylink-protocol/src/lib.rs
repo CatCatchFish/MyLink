@@ -5,6 +5,8 @@ use mylink_core::{DisplayInfo, KeyCode, MouseButton, PeerRole};
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 
+/// Compressed preview limit, before decoding.
+pub const MAX_WALLPAPER_BYTES: usize = 64 * 1024;
 /// Wire protocol version.
 pub const PROTOCOL_VERSION: u16 = 1;
 
@@ -81,6 +83,8 @@ pub enum WireMessage {
     Pong { seq: u64 },
     /// Bidirectional UTF-8 clipboard text synchronization.
     ClipboardText { text: String },
+    /// Optional, one per authenticated desktop session negotiated via ALPN.
+    WallpaperPreview { jpeg: Vec<u8> },
 }
 
 /// Derives a channel-bound mutual-authentication proof tying the shared secret/PIN

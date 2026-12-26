@@ -27,6 +27,7 @@ use tokio_rustls::{TlsAcceptor, TlsConnector, TlsStream};
 use tracing::{debug, info, warn};
 
 pub const DEFAULT_PORT: u16 = 24800;
+const PREVIEW_ALPN: &[u8] = b"mylink-wallpaper/1";
 pub const MDNS_SERVICE_TYPE: &str = "_mylink._tcp.local.";
 
 /// Discovered receiver on the local network.
@@ -34,6 +35,7 @@ pub const MDNS_SERVICE_TYPE: &str = "_mylink._tcp.local.";
 pub struct DiscoveredPeer {
     pub name: String,
     pub addr: SocketAddr,
+    pub addresses: Vec<SocketAddr>,
 }
 
 /// Owned read half of an authenticated TLS 1.3 connection.
@@ -129,6 +131,7 @@ pub struct WireChannel {
     pub peer_name: String,
     pub peer_displays: Vec<DisplayInfo>,
     pub remote_addr: SocketAddr,
+    pub supports_preview: bool,
 }
 
 impl WireChannel {
@@ -278,12 +281,13 @@ fn make_server_tls_config() -> Result<(rustls::ServerConfig, [u8; 32])> {
         PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(certified.key_pair.serialize_der()));
     let cert_sha256: [u8; 32] = Sha256::digest(cert_der.as_ref()).into();
 
-    let tls = rustls::ServerConfig::builder_with_provider(ring_provider())
+    let mut tls = rustls::ServerConfig::builder_with_provider(ring_provider())
         .with_protocol_versions(&[&rustls::version::TLS13])
         .context("TLS protocol versions failed")?
         .with_no_client_auth()
         .with_single_cert(vec![cert_der], key_der)
         .context("invalid TLS server cert")?;
+    tls.alpn_protocols = vec![PREVIEW_ALPN.to_vec()];
     Ok((tls, cert_sha256))
 }
 
@@ -360,6 +364,7 @@ pub async fn authenticate_incoming(
         .with_context(|| format!("TLS handshake timeout from {remote}"))?
         .with_context(|| format!("TLS handshake failed from {remote}"))?;
 
+    let supports_preview = tls_stream.get_ref().1.alpn_protocol() == Some(PREVIEW_ALPN);
     #[cfg(windows)]
     let socket = std::os::windows::io::AsRawSocket::as_raw_socket(tls_stream.get_ref().0);
     let (read_half, write_half) = tokio::io::split(TlsStream::Server(tls_stream));
@@ -414,6 +419,7 @@ pub async fn authenticate_incoming(
 
             info!("authenticated host '{device_name}' from {remote}");
             Ok(WireChannel {
+                supports_preview,
                 reader,
                 writer,
                 peer_name: device_name,
@@ -428,10 +434,25 @@ pub async fn authenticate_incoming(
 /// Connects from the Windows Host to a macOS Receiver over TCP + TLS 1.3 (`TCP_NODELAY`)
 /// and performs mutual PIN authentication.
 pub async fn connect_to_receiver(addr: SocketAddr, secret: &str) -> Result<WireChannel> {
-    let tcp = tokio::time::timeout(Duration::from_secs(5), TcpStream::connect(addr))
+    connect_inner(&[addr], secret, false).await
+}
+
+/// Only retry TCP establishment, never bypass a TLS or pairing rejection.
+/// Multiple addresses may belong to the same advertised Mac (e.g. Wi-Fi and Ethernet).
+pub async fn connect_to_addresses(addresses: &[SocketAddr], secret: &str) -> Result<WireChannel> {
+    connect_inner(addresses, secret, true).await
+}
+
+async fn connect_inner(
+    addresses: &[SocketAddr],
+    secret: &str,
+    preview: bool,
+) -> Result<WireChannel> {
+    let tcp = tokio::time::timeout(Duration::from_secs(5), TcpStream::connect(addresses))
         .await
-        .with_context(|| format!("timed out connecting TCP to {addr}"))?
-        .with_context(|| format!("TCP connect to {addr} failed"))?;
+        .with_context(|| format!("timed out connecting TCP to {addresses:?}"))?
+        .with_context(|| format!("TCP connect to {addresses:?} failed"))?;
+    let addr = tcp.peer_addr()?;
     configure_tcp_stream(&tcp);
 
     let provider = ring_provider();
@@ -441,13 +462,16 @@ pub async fn connect_to_receiver(addr: SocketAddr, secret: &str) -> Result<WireC
         observed_sha256: observed_sha256.clone(),
     });
 
-    let tls_cfg = rustls::ClientConfig::builder_with_provider(provider)
+    let mut tls_cfg = rustls::ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])
         .context("TLS protocol versions failed")?
         .dangerous()
         .with_custom_certificate_verifier(verifier)
         .with_no_client_auth();
 
+    if preview {
+        tls_cfg.alpn_protocols = vec![PREVIEW_ALPN.to_vec()];
+    }
     let connector = TlsConnector::from(Arc::new(tls_cfg));
     let server_name = ServerName::try_from("mylink.local").expect("valid DNS name");
     let tls_stream =
@@ -462,6 +486,7 @@ pub async fn connect_to_receiver(addr: SocketAddr, secret: &str) -> Result<WireC
         .and_then(|g| *g)
         .context("missing peer TLS certificate fingerprint")?;
 
+    let supports_preview = tls_stream.get_ref().1.alpn_protocol() == Some(PREVIEW_ALPN);
     #[cfg(windows)]
     let socket = std::os::windows::io::AsRawSocket::as_raw_socket(tls_stream.get_ref().0);
     let (read_half, write_half) = tokio::io::split(TlsStream::Client(tls_stream));
@@ -505,6 +530,7 @@ pub async fn connect_to_receiver(addr: SocketAddr, secret: &str) -> Result<WireC
                 displays.len()
             );
             Ok(WireChannel {
+                supports_preview,
                 reader,
                 writer,
                 peer_name: device_name,
@@ -562,17 +588,16 @@ pub async fn discover_receiver(timeout: Duration) -> Result<DiscoveredPeer> {
             let rem = deadline.saturating_duration_since(std::time::Instant::now());
             match rx.recv_timeout(rem) {
                 Ok(ServiceEvent::ServiceResolved(info)) => {
-                    let ipv4 = info
-                        .get_addresses()
-                        .iter()
-                        .find(|ip| matches!(ip, IpAddr::V4(v4) if !v4.is_loopback()))
-                        .copied();
-                    if let Some(ip) = ipv4 {
-                        let addr = SocketAddr::new(ip, info.get_port());
+                    let mut addresses: Vec<_> = info.get_addresses().iter()
+                        .filter(|ip| matches!(ip, IpAddr::V4(v4) if !v4.is_loopback() && !v4.is_unspecified() && !v4.is_multicast()))
+                        .map(|ip| SocketAddr::new(*ip, info.get_port()))
+                        .collect();
+                    addresses.sort_by_key(|addr| (!matches!(addr.ip(), IpAddr::V4(ip) if ip.is_private()), *addr));
+                    if let Some(&addr) = addresses.first() {
                         let name = info.get_fullname().to_string();
                         debug!("mDNS resolved receiver {name} at {addr}");
                         let _ = daemon.shutdown();
-                        return Ok(DiscoveredPeer { name, addr });
+                        return Ok(DiscoveredPeer { name, addr, addresses });
                     }
                 }
                 Ok(_) => {}
@@ -591,6 +616,24 @@ pub async fn discover_receiver(timeout: Duration) -> Result<DiscoveredPeer> {
 mod tests {
     use super::*;
     use mylink_core::{KeyCode, Rect};
+
+    #[tokio::test]
+    async fn discovery_tries_another_address_after_tcp_refusal() {
+        let listener = ReceiverListener::bind(0).unwrap();
+        let addr: SocketAddr = ([127, 0, 0, 1], listener.local_addr().unwrap().port()).into();
+        let unused = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let server =
+            tokio::spawn(async move { listener.accept_host("482910", vec![]).await.unwrap() });
+        let channel = connect_to_addresses(&[unused, addr], "482910")
+            .await
+            .unwrap();
+        assert_eq!(channel.remote_addr, addr);
+        assert!(channel.supports_preview);
+        assert!(server.await.unwrap().supports_preview);
+    }
 
     #[tokio::test]
     async fn tcp_tls_mutual_auth_and_input_roundtrip() {
@@ -621,6 +664,7 @@ mod tests {
 
         // Correct PIN authenticates and receives macOS display list.
         let mut client = connect_to_receiver(addr, "482910").await.unwrap();
+        assert!(!client.supports_preview);
         assert_eq!(client.peer_displays, displays);
 
         let enter = WireMessage::FocusEnter {

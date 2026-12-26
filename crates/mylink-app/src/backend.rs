@@ -13,6 +13,11 @@ use crate::config::AppConfig;
 pub struct StatusSnapshot {
     pub running: bool,
     pub connected: bool,
+    pub connected_since: Option<std::time::Instant>,
+    pub disconnects: u32,
+    pub listen_port: Option<u16>,
+    #[cfg(windows)]
+    pub mac_preview: Option<Arc<Vec<u8>>>,
     pub paused: bool,
     pub remote_focus: bool,
     pub peer_name: String,
@@ -23,6 +28,45 @@ pub struct StatusSnapshot {
     pub mac_displays: Vec<DisplayInfo>,
     pub local_ips: Vec<String>,
     pub accessibility_trusted: bool,
+}
+
+impl StatusSnapshot {
+    fn disconnected(&mut self, reason: &str) {
+        if self.connected {
+            self.disconnects += 1;
+        }
+        self.connected = false;
+        self.connected_since = None;
+        self.last_error = Some(reason.into());
+        tracing::warn!("Session with {} ended: {reason}", self.peer_addr);
+    }
+}
+
+// Cancellation is asynchronous. Do not bind a replacement listener or install
+// a new hook until the previous task has dropped its socket and stopped writing status.
+#[derive(Default)]
+struct ServiceTask {
+    stop: Option<tokio::sync::oneshot::Sender<()>>,
+    task: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl ServiceTask {
+    fn shutdown(&mut self, runtime: &tokio::runtime::Runtime) -> anyhow::Result<()> {
+        if let Some(tx) = self.stop.take() {
+            let _ = tx.send(());
+        }
+        if let Some(task) = self.task.as_mut() {
+            let result = runtime.block_on(async {
+                tokio::time::timeout(std::time::Duration::from_millis(800), task).await
+            });
+            let result = result.map_err(|_| anyhow::anyhow!("服务正在停止，请稍后重试"))?;
+            self.task = None;
+            if let Err(e) = result {
+                tracing::error!("Background service exited: {e}");
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Detects primary LAN IPv4 address without external dependencies.
@@ -49,7 +93,7 @@ pub struct ServiceController {
     status: Arc<Mutex<StatusSnapshot>>,
     router: Arc<Mutex<Option<Arc<Mutex<mylink_router::HostRouter>>>>>,
     clipboard_enabled: Arc<AtomicBool>,
-    stop_tx: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    service: Mutex<ServiceTask>,
 }
 
 #[cfg(windows)]
@@ -74,7 +118,7 @@ impl ServiceController {
             status: Arc::new(Mutex::new(status)),
             router: Arc::new(Mutex::new(None)),
             clipboard_enabled: Arc::new(AtomicBool::new(clipboard_sync)),
-            stop_tx: Mutex::new(None),
+            service: Mutex::default(),
         })
     }
 
@@ -114,35 +158,38 @@ impl ServiceController {
     }
 
     pub fn stop(&self) {
-        if let Some(tx) = self.stop_tx.lock().unwrap().take() {
-            let _ = tx.send(());
+        let mut service = self.service.lock().unwrap();
+        if let Err(e) = service.shutdown(&self.runtime) {
+            tracing::warn!("{e}");
+            self.status.lock().unwrap().last_error = Some(e.to_string());
+            return;
         }
         *self.router.lock().unwrap() = None;
         if let Ok(mut st) = self.status.lock() {
             st.running = false;
             st.connected = false;
             st.remote_focus = false;
+            st.last_error = None;
+            st.listen_port = None;
             st.status_text = "已停止".into();
         }
     }
 
     pub fn start(&self, cfg: AppConfig) -> anyhow::Result<()> {
-        self.stop();
-
         let pin = cfg.pin.trim().to_string();
         anyhow::ensure!(pin.len() >= 6, "配对 PIN 至少需要 6 位字符");
         let peer_override = if cfg.peer.trim().is_empty() {
             None
         } else {
-            let addr: std::net::SocketAddr = cfg
-                .peer
-                .trim()
-                .parse()
-                .map_err(|_| anyhow::anyhow!("Mac 地址格式应为 IP:端口，例如 192.168.1.123:24800"))?;
+            let addr: std::net::SocketAddr = cfg.peer.trim().parse().map_err(|_| {
+                anyhow::anyhow!("Mac 地址格式应为 IP:端口，例如 192.168.1.123:24800")
+            })?;
             Some(addr)
         };
 
         let win_geom = mylink_input::windows::enumerate_displays()?;
+        let mut service = self.service.lock().unwrap();
+        service.shutdown(&self.runtime)?;
         let router_cfg = cfg.to_router_config();
         let batch = std::time::Duration::from_millis(cfg.batch_ms);
 
@@ -156,6 +203,7 @@ impl ServiceController {
             let mut st = self.status.lock().unwrap();
             st.running = true;
             st.connected = false;
+            st.connected_since = None;
             st.paused = false;
             st.remote_focus = false;
             st.last_error = None;
@@ -164,7 +212,7 @@ impl ServiceController {
         }
 
         let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
-        *self.stop_tx.lock().unwrap() = Some(stop_tx);
+        service.stop = Some(stop_tx);
         self.clipboard_enabled
             .store(cfg.clipboard_sync, Ordering::Release);
 
@@ -172,7 +220,7 @@ impl ServiceController {
         let router_slot = self.router.clone();
         let clipboard_enabled = self.clipboard_enabled.clone();
 
-        self.runtime.spawn(async move {
+        service.task = Some(self.runtime.spawn(async move {
             use mylink_cli::{session, ClipboardSync, InputQueue};
             use mylink_input::windows::WinHostCapture;
             use mylink_input::HostCapture;
@@ -227,6 +275,7 @@ impl ServiceController {
                     tracing::error!("Windows host capture hook failed to start: {e:#}");
                     let mut st = status.lock().unwrap();
                     st.running = false;
+                    st.listen_port = None;
                     st.last_error = Some(format!("Windows 键鼠钩子启动失败: {e:#}"));
                     st.status_text = "启动失败".into();
                     *router_slot.lock().unwrap() = None;
@@ -240,8 +289,8 @@ impl ServiceController {
                     break;
                 }
 
-                let target_addr = match peer_override {
-                    Some(addr) => addr,
+                let addresses = match peer_override {
+                    Some(addr) => vec![addr],
                     None => {
                         {
                             let mut st = status.lock().unwrap();
@@ -253,7 +302,7 @@ impl ServiceController {
                             res = mylink_net::discover_receiver(Duration::from_secs(5)) => res,
                         };
                         match found {
-                            Ok(peer) => peer.addr,
+                            Ok(peer) => peer.addresses,
                             Err(e) => {
                                 {
                                     let mut st = status.lock().unwrap();
@@ -269,13 +318,15 @@ impl ServiceController {
                     }
                 };
 
+                let target_addr = addresses[0];
                 {
                     let mut st = status.lock().unwrap();
+                    st.peer_addr = target_addr.to_string();
                     st.status_text = format!("正在连接 {target_addr}...");
                 }
                 let ch_res = tokio::select! {
                     _ = &mut stop_rx => break,
-                    res = mylink_net::connect_to_receiver(target_addr, &pin) => res,
+                    res = mylink_net::connect_to_addresses(&addresses, &pin) => res,
                 };
                 let channel = match ch_res {
                     Ok(ch) => ch,
@@ -284,7 +335,11 @@ impl ServiceController {
                             let mut st = status.lock().unwrap();
                             st.connected = false;
                             st.status_text = "连接失败，2 秒后重试...".into();
-                            st.last_error = Some(format!("{e:#}"));
+                            let reason = format!("{e:#}");
+                            if st.last_error.as_ref() != Some(&reason) {
+                                tracing::warn!("Connection to {target_addr} failed: {reason}");
+                            }
+                            st.last_error = Some(reason);
                         }
                         tokio::select! {
                             _ = &mut stop_rx => break,
@@ -297,8 +352,10 @@ impl ServiceController {
                 {
                     let mut st = status.lock().unwrap();
                     st.connected = true;
+                    st.connected_since = Some(std::time::Instant::now());
                     st.peer_name = channel.peer_name.clone();
-                    st.peer_addr = target_addr.to_string();
+                    st.peer_addr = channel.remote_addr.to_string();
+                    st.mac_preview = None;
                     st.mac_displays = mac_geom.displays.clone();
                     st.last_error = None;
                     st.status_text = format!("已连接 {}", channel.peer_name);
@@ -316,7 +373,7 @@ impl ServiceController {
                         stopped = true;
                         Ok(())
                     }
-                    res = session::host(
+                    res = session::host_with_preview(
                         channel,
                         &queue,
                         batch,
@@ -328,6 +385,7 @@ impl ServiceController {
                             router.lock().unwrap().update_mac_geometry(geom);
                         },
                         |text| clip_sync.apply_remote(text),
+                        |jpeg| status.lock().unwrap().mac_preview = Some(Arc::new(jpeg)),
                     ) => res,
                     _ = overflow.notified() => Err(anyhow::anyhow!("输入队列饱和或捕获模式切换失败")),
                 };
@@ -350,10 +408,11 @@ impl ServiceController {
 
                 {
                     let mut st = status.lock().unwrap();
-                    st.connected = false;
                     st.remote_focus = false;
                     if let Err(e) = result {
-                        st.last_error = Some(format!("{e:#}"));
+                        st.disconnected(&format!("{e:#}"));
+                    } else {
+                        st.connected = false;
                     }
                     st.status_text = "连接已断开，2 秒后自动重连...".into();
                 }
@@ -369,9 +428,11 @@ impl ServiceController {
                 st.running = false;
                 st.connected = false;
                 st.remote_focus = false;
+                st.last_error = None;
+                st.listen_port = None;
                 st.status_text = "已停止".into();
             }
-        });
+        }));
 
         Ok(())
     }
@@ -389,7 +450,7 @@ pub struct ServiceController {
     runtime: tokio::runtime::Runtime,
     status: Arc<Mutex<StatusSnapshot>>,
     clipboard_enabled: Arc<AtomicBool>,
-    stop_tx: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    service: Mutex<ServiceTask>,
 }
 
 #[cfg(target_os = "macos")]
@@ -414,7 +475,7 @@ impl ServiceController {
             runtime,
             status: Arc::new(Mutex::new(status)),
             clipboard_enabled: Arc::new(AtomicBool::new(clipboard_sync)),
-            stop_tx: Mutex::new(None),
+            service: Mutex::default(),
         })
     }
 
@@ -434,19 +495,22 @@ impl ServiceController {
     }
 
     pub fn stop(&self) {
-        if let Some(tx) = self.stop_tx.lock().unwrap().take() {
-            let _ = tx.send(());
+        let mut service = self.service.lock().unwrap();
+        if let Err(e) = service.shutdown(&self.runtime) {
+            tracing::warn!("{e}");
+            self.status.lock().unwrap().last_error = Some(e.to_string());
+            return;
         }
         if let Ok(mut st) = self.status.lock() {
             st.running = false;
             st.connected = false;
+            st.last_error = None;
+            st.listen_port = None;
             st.status_text = "已停止".into();
         }
     }
 
     pub fn start(&self, cfg: AppConfig) -> anyhow::Result<()> {
-        self.stop();
-
         let pin = cfg.receiver_pin.trim().to_string();
         anyhow::ensure!(pin.len() >= 6, "配对 PIN 至少需要 6 位字符");
         if !mylink_input::macos::is_accessibility_trusted() {
@@ -454,21 +518,37 @@ impl ServiceController {
         }
 
         let displays = mylink_input::macos::enumerate_displays()?;
-        let listener = mylink_net::ReceiverListener::bind(cfg.listen_port)?;
+        let mut service = self.service.lock().unwrap();
+        let bind = || {
+            let _guard = self.runtime.enter();
+            mylink_net::ReceiverListener::bind(cfg.listen_port).inspect_err(|e| {
+                tracing::warn!("Receiver bind failed: {e:#}");
+            })
+        };
+        // If switching ports, reserve the new one before retiring a healthy listener.
+        let same_port = self.status.lock().unwrap().listen_port == Some(cfg.listen_port);
+        let reserved = if same_port { None } else { Some(bind()?) };
+        service.shutdown(&self.runtime)?;
+        let listener = match reserved {
+            Some(socket) => socket,
+            None => bind()?,
+        };
         let port = listener.local_addr()?.port();
 
         {
             let mut st = self.status.lock().unwrap();
             st.running = true;
             st.connected = false;
+            st.connected_since = None;
             st.last_error = None;
+            st.listen_port = Some(port);
             st.mac_displays = displays.displays.clone();
             st.local_ips = detect_local_ipv4s();
             st.status_text = format!("监听中 (端口 {port})，等待 Windows 连接...");
         }
 
         let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
-        *self.stop_tx.lock().unwrap() = Some(stop_tx);
+        service.stop = Some(stop_tx);
         self.clipboard_enabled
             .store(cfg.clipboard_sync, Ordering::Release);
 
@@ -476,14 +556,20 @@ impl ServiceController {
         let clipboard_enabled = self.clipboard_enabled.clone();
         let natural_scroll = cfg.natural_scroll;
         let smooth_ms = cfg.smooth_mode.to_option();
+        let wallpaper = cfg
+            .share_wallpaper
+            .then(crate::wallpaper::primary_path)
+            .flatten();
+        let cached = Arc::new(tokio::sync::OnceCell::new());
 
-        self.runtime.spawn(async move {
+        service.task = Some(self.runtime.spawn(async move {
             use mylink_cli::{motion, session, ClipboardSync, InputQueue};
             use mylink_input::macos::{enumerate_displays, MacInjector};
             use mylink_protocol::WireMessage;
             use std::time::Duration;
 
-            let _mdns = mylink_net::MdnsAdvertiser::start(port).ok();
+            let _mdns = mylink_net::MdnsAdvertiser::start(port)
+                .inspect_err(|e| tracing::warn!("mDNS advertisement failed: {e:#}")).ok();
             let acceptor = listener.acceptor();
             let cert_sha256 = listener.cert_sha256();
 
@@ -525,6 +611,7 @@ impl ServiceController {
                     tracing::error!("macOS injection worker thread failed to spawn: {e:#}");
                     let mut st = status.lock().unwrap();
                     st.running = false;
+                    st.listen_port = None;
                     st.last_error = Some(format!("注入线程启动失败: {e:#}"));
                     st.status_text = "启动失败".into();
                     return;
@@ -539,6 +626,7 @@ impl ServiceController {
                 tracing::error!("macOS injector initialization failed: {e:#}");
                 let mut st = status.lock().unwrap();
                 st.running = false;
+                st.listen_port = None;
                 st.last_error = Some(format!("{e:#}"));
                 st.status_text = "启动失败".into();
                 let _ = worker.join();
@@ -560,7 +648,10 @@ impl ServiceController {
                         let _ = worker.join();
                         break;
                     }
-                    _ = sessions.join_next(), if !sessions.is_empty() => {
+                    done = sessions.join_next(), if !sessions.is_empty() => {
+                        if let Some(Err(err)) = done {
+                            status.lock().unwrap().disconnected(&format!("Session worker failed: {err}"));
+                        }
                         None
                     }
                     result = handshakes.join_next(), if !handshakes.is_empty() => {
@@ -569,13 +660,26 @@ impl ServiceController {
                                 newest = id;
                                 Some(ch)
                             }
-                            _ => continue,
+                            Some(Ok((_, Ok(Ok(_))))) => continue,
+                            failed => {
+                                let reason = match failed {
+                                    Some(Ok((_, Ok(Err(e))))) => format!("{e:#}"),
+                                    _ => "TLS handshake timeout".into(),
+                                };
+                                tracing::warn!("Incoming connection rejected: {reason}");
+                                let mut st = status.lock().unwrap();
+                                if !st.connected {
+                                    st.last_error = Some(reason);
+                                }
+                                continue;
+                            }
                         }
                     }
                     accepted = listener.accept_raw() => {
                         let (stream, remote) = match accepted {
                             Ok(pair) => pair,
-                            Err(_) => {
+                            Err(e) => {
+                                tracing::warn!("TCP accept failed: {e}");
                                 tokio::time::sleep(Duration::from_millis(100)).await;
                                 continue;
                             }
@@ -610,7 +714,9 @@ impl ServiceController {
                     has_active = false;
                     inbox.reset(true);
                     if let Ok(mut st) = status.lock() {
-                        st.connected = false;
+                        if st.connected {
+                            st.disconnected(if replacement.is_some() { "New connection replaced the previous session" } else { "Session closed" });
+                        }
                         st.status_text = format!("监听中 (端口 {port})，等待 Windows 重连...");
                     }
                 }
@@ -619,6 +725,7 @@ impl ServiceController {
                 };
                 if let Ok(mut st) = status.lock() {
                     st.connected = true;
+                    st.connected_since = Some(std::time::Instant::now());
                     st.peer_name = channel.peer_name.clone();
                     st.peer_addr = channel.remote_addr.to_string();
                     st.last_error = None;
@@ -628,8 +735,23 @@ impl ServiceController {
                 let queue = inbox.clone();
                 let st_err = status.clone();
                 let clip_flag = clipboard_enabled.clone();
+                let path = wallpaper.clone().filter(|_| channel.supports_preview);
+                let cache = cached.clone();
                 sessions.spawn(async move {
                     let (clip_tx, clip_rx) = tokio::sync::mpsc::channel(4);
+                    // Use the existing low-priority outbound queue; never block heartbeats
+                    // on image decoding. The sender belongs only to this TLS session.
+                    if let Some(path) = path {
+                        let tx = clip_tx.clone();
+                        tokio::spawn(async move {
+                            let preview = cache.get_or_init(|| async move {
+                                tokio::task::spawn_blocking(move || crate::wallpaper::thumbnail(&path)).await.ok().flatten()
+                            }).await;
+                            if let Some(jpeg) = preview {
+                                let _ = tx.send(WireMessage::WallpaperPreview { jpeg: jpeg.clone() }).await;
+                            }
+                        });
+                    }
                     let clip_sync = ClipboardSync::start(clip_flag, clip_tx);
                     if let Err(e) = session::receiver(
                         channel,
@@ -641,7 +763,7 @@ impl ServiceController {
                     .await
                     {
                         if let Ok(mut st) = st_err.lock() {
-                            st.last_error = Some(format!("{e:#}"));
+                            st.disconnected(&format!("{e:#}"));
                         }
                     }
                     drop(clip_sync);
@@ -652,9 +774,11 @@ impl ServiceController {
             if let Ok(mut st) = status.lock() {
                 st.running = false;
                 st.connected = false;
+                st.last_error = None;
+                st.listen_port = None;
                 st.status_text = "已停止".into();
             }
-        });
+        }));
 
         Ok(())
     }
@@ -672,4 +796,76 @@ pub fn open_accessibility_settings() {
     let _ = std::process::Command::new("open")
         .arg("x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")
         .spawn();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shutdown_releases_the_listener_before_rebind() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let mut service = ServiceTask::default();
+        let mut port = 0;
+        for _ in 0..12 {
+            let socket = {
+                let _guard = rt.enter();
+                mylink_net::ReceiverListener::bind(port).unwrap()
+            };
+            port = socket.local_addr().unwrap().port();
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            service.stop = Some(tx);
+            service.task = Some(rt.spawn(async move {
+                let _ = rx.await;
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                drop(socket);
+            }));
+            service.shutdown(&rt).unwrap();
+        }
+    }
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "requires a Mac desktop and Accessibility permission"]
+    fn desktop_restart_and_busy_port_keep_receiver_reachable() {
+        use mylink_protocol::WireMessage::{Ping, Pong};
+        use std::net::TcpListener;
+        let ctl = ServiceController::new(false).unwrap();
+        let port = TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let mut cfg = AppConfig {
+            listen_port: port,
+            clipboard_sync: false,
+            ..Default::default()
+        };
+        let addr = ([127, 0, 0, 1], port).into();
+        for _ in 0..8 {
+            ctl.start(cfg.clone()).unwrap();
+        }
+        let mut host = ctl
+            .runtime
+            .block_on(mylink_net::connect_to_receiver(addr, &cfg.receiver_pin))
+            .unwrap();
+        let busy = TcpListener::bind("0.0.0.0:0").unwrap();
+        cfg.listen_port = busy.local_addr().unwrap().port();
+        assert!(ctl.start(cfg).is_err());
+        assert_eq!(ctl.snapshot().listen_port, Some(port));
+        ctl.runtime.block_on(async {
+            host.send_msg(&Ping { seq: 1 }).await.unwrap();
+            let msg = tokio::time::timeout(std::time::Duration::from_secs(2), host.recv_msg())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(msg, Pong { seq: 1 });
+        });
+        ctl.stop();
+        assert!(!ctl.is_running());
+        TcpListener::bind(("0.0.0.0", port)).unwrap();
+    }
 }
