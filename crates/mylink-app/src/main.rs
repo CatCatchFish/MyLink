@@ -1296,7 +1296,7 @@ impl MyLinkDesktopApp {
             ui,
             theme,
             "摇动查找光标",
-            Some("快速来回晃动鼠标，在本机显示光环和拖尾"),
+            Some("快速大幅摇动三个来回，显示光环和拖尾"),
             |ui| {
                 if ui_mac::oink_switch(ui, theme, &mut self.cfg.shake_to_find) {
                     self.mark_dirty();

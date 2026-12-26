@@ -25,7 +25,7 @@ pub(crate) fn cancel() {
 pub(crate) struct Shake {
     x: Axis,
     y: Axis,
-    started: Option<Instant>,
+    last_motion: Option<Instant>,
     cooldown: Option<Instant>,
 }
 
@@ -34,33 +34,46 @@ struct Axis {
     direction: f64,
     distance: f64,
     backwards: f64,
-    strokes: u8,
+    // Start times of the current stroke and its five immediate predecessors.
+    starts: [Option<Instant>; 6],
+    reversal: Option<Instant>,
 }
 
+const MIN_STROKE: f64 = 120.;
+const SHAKE_WINDOW: Duration = Duration::from_millis(650);
+const MAX_PAUSE: Duration = Duration::from_millis(160);
+const COOLDOWN: Duration = Duration::from_millis(1500);
+
 impl Axis {
-    fn add(&mut self, d: f64) -> bool {
+    fn add(&mut self, d: f64, now: Instant) -> bool {
         if d == 0. {
             return false;
         }
         if self.direction == 0. {
             self.direction = d.signum();
+            self.starts[0] = Some(now);
         }
         if d * self.direction > 0. {
             self.distance += d.abs() - self.backwards;
             self.backwards = 0.;
+            self.reversal = None;
         } else {
+            self.reversal.get_or_insert(now);
             self.backwards += d.abs();
             if self.backwards < 16. {
                 return false;
             }
-            if self.distance >= 60. {
-                self.strokes += 1;
+            if self.distance < MIN_STROKE {
+                self.starts.fill(None);
             }
+            self.starts.rotate_right(1);
+            self.starts[0] = self.reversal.take();
             self.direction = -self.direction;
             self.distance = self.backwards;
             self.backwards = 0.;
         }
-        self.strokes >= 3 && self.distance >= 60.
+        self.distance >= MIN_STROKE
+            && self.starts[5].is_some_and(|t| now.duration_since(t) <= SHAKE_WINDOW)
     }
 }
 
@@ -70,16 +83,14 @@ impl Shake {
             return false;
         }
         if self
-            .started
-            .is_none_or(|s| now.duration_since(s) > Duration::from_millis(550))
+            .last_motion
+            .is_some_and(|s| now.duration_since(s) > MAX_PAUSE)
         {
-            *self = Self {
-                started: Some(now),
-                ..Default::default()
-            };
+            *self = Self::default();
         }
-        if self.x.add(dx) || self.y.add(dy) {
-            self.cooldown = Some(now + Duration::from_millis(1000));
+        self.last_motion = Some(now);
+        if self.x.add(dx, now) || self.y.add(dy, now) {
+            self.cooldown = Some(now + COOLDOWN);
             return true;
         }
         false
@@ -150,6 +161,53 @@ impl Trail {
 mod tests {
     use super::*;
     #[test]
+    fn ignore_small_or_slow_shakes_and_limit_retriggers() {
+        let start = Instant::now();
+        let shake = |s: &mut Shake, offset, step, distance: f64| {
+            [
+                distance, -distance, distance, -distance, distance, -distance,
+            ]
+            .into_iter()
+            .enumerate()
+            .any(|(i, d)| {
+                s.sample(
+                    d,
+                    0.,
+                    start + Duration::from_millis(offset + i as u64 * step),
+                )
+            })
+        };
+        assert!(!shake(&mut Shake::default(), 0, 90, 110.));
+        assert!(!shake(&mut Shake::default(), 0, 145, 150.));
+        let mut s = Shake::default();
+        assert!(shake(&mut s, 0, 90, 150.));
+        assert!(!shake(&mut s, 1300, 90, 150.));
+        assert!(shake(&mut s, 2000, 90, 150.));
+    }
+
+    #[test]
+    fn pause_breaks_a_shake_even_inside_the_window() {
+        let mut s = Shake::default();
+        let start = Instant::now();
+        for (i, ms) in [0, 50, 100, 320, 370, 420].into_iter().enumerate() {
+            let dx = if i % 2 == 0 { 150. } else { -150. };
+            assert!(!s.sample(dx, 0., start + Duration::from_millis(ms)));
+        }
+    }
+
+    #[test]
+    fn two_large_round_trips_or_interrupted_strokes_do_not_trigger() {
+        let mut s = Shake::default();
+        let start = Instant::now();
+        for (i, dx) in [300., -300., 300., -300., 40., -300., 300., -300., 300.]
+            .into_iter()
+            .enumerate()
+        {
+            assert!(!s.sample(dx, 0., start + Duration::from_millis(i as u64 * 65)));
+        }
+    }
+
+    #[test]
     fn only_repeated_quick_reversals_trigger() {
         let mut s = Shake::default();
         let start = Instant::now();
@@ -172,7 +230,7 @@ mod tests {
             let mut s = Shake::default();
             let mut hits = 0;
             for i in 0..80 {
-                let d = 8. * (-1f64).powi(i / 10);
+                let d = 14. * (-1f64).powi(i / 10);
                 let (x, y) = if vertical { (0., d) } else { (d, 0.) };
                 hits += s.sample(x, y, start + Duration::from_millis(i as u64 * 7)) as u8;
             }
