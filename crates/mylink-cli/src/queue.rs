@@ -127,7 +127,7 @@ impl InputQueue {
         if matches!(msg, FocusEnter { .. } | FocusLeave { .. }) {
             self.focus_ready.notify_one();
         }
-        if matches!(msg, Key { .. } | Button { .. }) {
+        if matches!(msg, Key { .. } | Button { .. } | Scroll { .. }) {
             self.action_ready.notify_one();
         }
         st.items.push_back(msg);
@@ -150,7 +150,7 @@ impl InputQueue {
                 .unwrap()
                 .items
                 .iter()
-                .any(|m| matches!(m, Key { .. } | Button { .. }))
+                .any(|m| matches!(m, Key { .. } | Button { .. } | Scroll { .. }))
             {
                 sleep_until(earliest).await;
                 return;
@@ -260,6 +260,26 @@ mod tests {
             dx: 1.,
             dy: 0.,
         }
+    }
+
+    #[tokio::test]
+    async fn scroll_interrupts_pacing_in_fifo_order() {
+        let q = InputQueue::default();
+        let wheel = Scroll {
+            epoch: 1,
+            dx: 0.,
+            dy: 1.,
+        };
+        q.push(movement(9.)).unwrap();
+        q.push(wheel.clone()).unwrap();
+        tokio::time::timeout(
+            Duration::from_millis(200),
+            q.wait_for_action(Instant::now()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(q.next(None).await, movement(9.));
+        assert_eq!(q.next(None).await, wheel);
     }
 
     #[tokio::test]

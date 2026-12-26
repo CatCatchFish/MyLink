@@ -7,6 +7,9 @@ pub mod locator;
 #[cfg(any(windows, test))]
 mod park;
 
+#[cfg(any(target_os = "macos", test))]
+mod visibility;
+
 #[cfg(windows)]
 pub mod windows;
 

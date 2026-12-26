@@ -10,7 +10,7 @@ const FRAME: Duration = Duration::from_micros(8333);
 const EDGE_FRAME: Duration = Duration::from_millis(17);
 const ENTRY_STEP: f64 = 12.;
 const LARGE_ENTRY: f64 = 64.;
-const SCROLL_FRAME: Duration = Duration::from_millis(16);
+const SCROLL_FRAME: Duration = Duration::from_millis(12);
 
 fn snap_span(target_ms: f64) -> Duration {
     let frames = (target_ms / (FRAME.as_secs_f64() * 1000.0))
@@ -41,12 +41,17 @@ struct MovePlan {
 
 impl MovePlan {
     fn total_delta(&self) -> Point {
-        self.waypoints.last().map_or(Point::default(), |w| w.cum_delta)
+        self.waypoints
+            .last()
+            .map_or(Point::default(), |w| w.cum_delta)
     }
 
     fn remaining_delta(&self) -> Point {
         let total = self.total_delta();
-        Point::new(total.x - self.emitted_delta.x, total.y - self.emitted_delta.y)
+        Point::new(
+            total.x - self.emitted_delta.x,
+            total.y - self.emitted_delta.y,
+        )
     }
 
     /// Samples the polyline at normalized progress `u` in `0.0..=1.0` by arc length.
@@ -126,7 +131,6 @@ impl MovePlan {
 
 struct ScrollPlan {
     epoch: u64,
-    first_fraction: f64,
     remaining: Point,
     next: Instant,
     steps: u32,
@@ -276,8 +280,10 @@ impl Motion {
                 if let Some(g) = gap {
                     let g_ms = g.as_secs_f64() * 1000.0;
                     if (25.0..=140.0).contains(&g_ms) {
-                        self.avg_gap_ms =
-                            Some(self.avg_gap_ms.map_or(g_ms, |prev| prev * 0.75 + g_ms * 0.25));
+                        self.avg_gap_ms = Some(
+                            self.avg_gap_ms
+                                .map_or(g_ms, |prev| prev * 0.75 + g_ms * 0.25),
+                        );
                     }
                 }
 
@@ -355,8 +361,8 @@ impl Motion {
                 let mut start_fraction = 0.;
                 let mut effective_start = now;
                 if let Some(entry) = &mut self.entry {
-                    let travelled = (self.cursor.x - entry.origin.x)
-                        .hypot(self.cursor.y - entry.origin.y);
+                    let travelled =
+                        (self.cursor.x - entry.origin.x).hypot(self.cursor.y - entry.origin.y);
                     if !entry.revealed && travelled < ENTRY_STEP && cum_len >= LARGE_ENTRY {
                         start_fraction = ENTRY_STEP / cum_len;
                         entry.revealed = true;
@@ -391,30 +397,26 @@ impl Motion {
 
                 // Avoid emitting two cursor updates < 4 ms apart if a packet arrives
                 // right after a scheduled 120 Hz frame; otherwise step immediately.
-                let recent_emit = self.last_emit.filter(|&t| {
-                    now >= t && now.saturating_duration_since(t) < FRAME / 2
-                });
+                let recent_emit = self
+                    .last_emit
+                    .filter(|&t| now >= t && now.saturating_duration_since(t) < FRAME / 2);
 
-                let (start_time, next_tick, frame_idx, duration) =
-                    if effective_start > now {
-                        let start = effective_start.checked_sub(FRAME).unwrap_or(effective_start);
-                        (
-                            start,
-                            effective_start,
-                            1,
-                            span.max(FRAME),
-                        )
-                    } else if span <= FRAME {
-                        (now, now, 1, Duration::from_nanos(1))
-                    } else if let Some(last_t) = recent_emit {
-                        let next = (last_t + FRAME).max(now + Duration::from_millis(1));
-                        (now, next, 1, span)
-                    } else {
-                        // Start 1 frame into the segment so frame 0 moves at the exact same
-                        // uniform velocity as every subsequent 120 Hz frame (no sawtooth jump).
-                        let start = now.checked_sub(FRAME).unwrap_or(now);
-                        (start, now, 1, span)
-                    };
+                let (start_time, next_tick, frame_idx, duration) = if effective_start > now {
+                    let start = effective_start
+                        .checked_sub(FRAME)
+                        .unwrap_or(effective_start);
+                    (start, effective_start, 1, span.max(FRAME))
+                } else if span <= FRAME {
+                    (now, now, 1, Duration::from_nanos(1))
+                } else if let Some(last_t) = recent_emit {
+                    let next = (last_t + FRAME).max(now + Duration::from_millis(1));
+                    (now, next, 1, span)
+                } else {
+                    // Start 1 frame into the segment so frame 0 moves at the exact same
+                    // uniform velocity as every subsequent 120 Hz frame (no sawtooth jump).
+                    let start = now.checked_sub(FRAME).unwrap_or(now);
+                    (start, now, 1, span)
+                };
 
                 let mut plan = MovePlan {
                     epoch,
@@ -469,13 +471,12 @@ impl Motion {
                 let steps = if self.fixed_ms == Some(0) || amount < 0.5 {
                     1
                 } else if amount <= 1. {
-                    3
-                } else {
                     4
+                } else {
+                    5
                 };
                 self.pending = Some(Pending::Scroll(ScrollPlan {
                     epoch,
-                    first_fraction: 0.5,
                     remaining: Point::new(dx, dy),
                     next: now,
                     steps,
@@ -580,8 +581,10 @@ impl Motion {
         let Some(Pending::Scroll(s)) = self.pending.as_mut() else {
             return;
         };
-        let fraction = (count as f64 / s.steps as f64).max(s.first_fraction);
-        s.first_fraction = 0.;
+        // Linear deceleration: weights 4:3:2:1 for one notch. Late ticks
+        // combine elapsed weights; a flush always sends the exact remainder.
+        let fraction =
+            (count * (2 * s.steps + 1 - count)) as f64 / (s.steps * (s.steps + 1)) as f64;
         let dx = s.remaining.x * fraction;
         let dy = s.remaining.y * fraction;
         s.steps -= count;
@@ -626,7 +629,9 @@ mod tests {
         let mut frames = Vec::new();
         for i in 1..=20 {
             let now = start + Duration::from_millis(i * 80);
-            m.input(movement(i as f64 * 80., 80.), now, |e| frames.push((now, e)));
+            m.input(movement(i as f64 * 80., 80.), now, |e| {
+                frames.push((now, e))
+            });
             while let Some(next) = m.deadline() {
                 if next >= start + Duration::from_millis((i + 1) * 80) {
                     break;
@@ -640,7 +645,11 @@ mod tests {
         }
 
         // Expect ~10 frames per 80 ms packet (~120 Hz), monotonic, exact total delta.
-        assert!(frames.len() >= 180, "expected ~120 Hz output, got {}", frames.len());
+        assert!(
+            frames.len() >= 180,
+            "expected ~120 Hz output, got {}",
+            frames.len()
+        );
         let mut prev = 0.;
         let mut total_dx = 0.;
         let mut step_sizes = Vec::new();
@@ -695,17 +704,22 @@ mod tests {
         }
 
         // Must pass near the corner (40, 0) rather than cutting diagonally through (20, 20)!
-        let saw_corner = frames.iter().any(|e| {
-            matches!(e, PointerMove { x, y, .. } if *x >= 35. && *y <= 5.)
-        });
-        assert!(saw_corner, "trajectory cut corner instead of following waypoints: {frames:?}");
+        let saw_corner = frames
+            .iter()
+            .any(|e| matches!(e, PointerMove { x, y, .. } if *x >= 35. && *y <= 5.));
+        assert!(
+            saw_corner,
+            "trajectory cut corner instead of following waypoints: {frames:?}"
+        );
         let (sum_dx, sum_dy) = frames.iter().fold((0., 0.), |(ax, ay), e| match e {
             PointerMove { dx, dy, .. } => (ax + dx, ay + dy),
             _ => (ax, ay),
         });
         assert!((sum_dx - 40.).abs() < 1e-6);
         assert!((sum_dy - 40.).abs() < 1e-6);
-        assert!(matches!(frames.last(), Some(PointerMove { x, y, .. }) if (*x - 40.).abs() < 1e-6 && (*y - 40.).abs() < 1e-6));
+        assert!(
+            matches!(frames.last(), Some(PointerMove { x, y, .. }) if (*x - 40.).abs() < 1e-6 && (*y - 40.).abs() < 1e-6)
+        );
     }
 
     #[test]
@@ -725,7 +739,9 @@ mod tests {
         };
         m.input(up.clone(), t2, |e| frames.push(e));
         assert_eq!(frames.last(), Some(&up));
-        assert!(matches!(frames[frames.len() - 2], PointerMove { x, .. } if (x - 60.).abs() < 1e-6));
+        assert!(
+            matches!(frames[frames.len() - 2], PointerMove { x, .. } if (x - 60.).abs() < 1e-6)
+        );
         let total: f64 = frames
             .iter()
             .map(|m| match m {
@@ -749,11 +765,7 @@ mod tests {
         assert_eq!(frames.len(), 1);
         assert!(matches!(frames[0], PointerMove { x, .. } if (x - 100.).abs() < 1e-6));
         m.input(movement(0., -100.), t1 + Duration::from_secs(2), |_| {});
-        m.input(
-            FocusLeave { epoch: 0 },
-            t1 + Duration::from_secs(2),
-            |_| {},
-        );
+        m.input(FocusLeave { epoch: 0 }, t1 + Duration::from_secs(2), |_| {});
         m.tick(t1 + Duration::from_secs(3), |_| panic!("stale move"));
         assert!(m.deadline().is_none());
     }
@@ -781,6 +793,42 @@ mod tests {
     }
 
     #[test]
+    fn wheel_eases_and_catches_up_without_losing_distance() {
+        let t = Instant::now();
+        let mut m = Motion::new(None);
+        let mut deltas = vec![];
+        let mut collect = |e| {
+            if let Scroll { dx, .. } = e {
+                deltas.push(dx);
+            }
+        };
+        let wheel = |dx| Scroll {
+            epoch: 1,
+            dx,
+            dy: 0.,
+        };
+        m.input(wheel(1.), t, &mut collect);
+        for i in 1..4 {
+            m.tick(t + SCROLL_FRAME * i, &mut collect);
+        }
+        assert!(deltas.windows(2).all(|p| p[0] > p[1]));
+        assert!((deltas.iter().sum::<f64>() - 1.).abs() < 1e-10);
+        let mut total = 0.;
+        let mut add = |e| {
+            if let Scroll { dx, .. } = e {
+                total += dx;
+            }
+        };
+        m.input(wheel(2.), t, &mut add);
+        m.input(wheel(1.), t + SCROLL_FRAME, &mut add);
+        m.tick(t + SCROLL_FRAME * 10, &mut add);
+        assert!((total - 3.).abs() < 1e-10);
+        assert!(m.deadline().is_none());
+        m.input(wheel(0.1), t, |e| assert_eq!(e, wheel(0.1)));
+        assert!(m.deadline().is_none());
+    }
+
+    #[test]
     fn wheel_keeps_total_and_flushes_before_modifiers() {
         let mut m = Motion::new(Some(64));
         let t = Instant::now();
@@ -791,7 +839,7 @@ mod tests {
         };
         let mut out = Vec::new();
         m.input(wheel(1.), t, |e| out.push(e));
-        assert_eq!(out, vec![wheel(0.5)]);
+        assert_eq!(out, vec![wheel(0.4)]);
         m.tick(t + SCROLL_FRAME, |e| out.push(e));
         m.input(wheel(-2.), t + SCROLL_FRAME, |e| out.push(e));
         let key = Key {
@@ -800,17 +848,14 @@ mod tests {
             pressed: true,
         };
         m.input(key.clone(), t + SCROLL_FRAME, |e| out.push(e));
-        assert_eq!(
-            out,
-            vec![
-                wheel(0.5),
-                wheel(0.25),
-                wheel(0.25),
-                wheel(-1.),
-                wheel(-1.),
-                key
-            ]
-        );
+        assert_eq!(out.len(), 6);
+        assert_eq!(out.last(), Some(&key));
+        for (msg, expected) in out[..5].iter().zip([0.4, 0.3, 0.3, -2. / 3., -4. / 3.]) {
+            let Scroll { dy, .. } = msg else {
+                panic!("wheel order")
+            };
+            assert!((*dy - expected).abs() < 1e-10);
+        }
         assert!(m.deadline().is_none());
     }
 

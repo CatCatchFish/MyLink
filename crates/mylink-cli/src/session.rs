@@ -94,10 +94,30 @@ pub async fn host_with_preview(
 #[derive(Default)]
 struct Pacer {
     earliest: Option<Instant>,
+    last_move: Option<Instant>,
+    burst_left: u8,
 }
 
 #[cfg(any(windows, test))]
 impl Pacer {
+    fn interval(&mut self, now: Instant, period: Duration, motion: bool) -> Duration {
+        if motion && period > Duration::from_millis(16) {
+            if self
+                .last_move
+                .replace(now)
+                .is_none_or(|last| now.duration_since(last) > Duration::from_millis(140))
+            {
+                self.burst_left = 2;
+                self.earliest = None;
+            }
+            if self.burst_left > 0 {
+                self.burst_left -= 1;
+                return Duration::from_millis(16);
+            }
+        }
+        period
+    }
+
     fn sent(&mut self, now: Instant, period: Duration) -> Instant {
         let floor = now + period.min(Duration::from_millis(16));
         let next = self.earliest.map_or(floor, |due| (due + period).max(floor));
@@ -166,7 +186,13 @@ async fn send_input(
         }
         if !batch.is_zero() {
             let now = Instant::now();
-            let next = pacer.sent(now, batch);
+            // A heartbeat alone must not delay the next input.
+            if ping && frames.len() == 1 {
+                continue;
+            }
+            let motion = frames.iter().any(|m| matches!(m, PointerMove { .. }));
+            let period = pacer.interval(now, batch, motion);
+            let next = pacer.sent(now, period);
             // Bound key and click latency without increasing the steady
             // pointer send rate. Keep this future alive across clipboard chunks.
             let action_due = now + batch.min(Duration::from_millis(16));
@@ -181,7 +207,7 @@ async fn send_input(
                         break;
                     }
                     _ = &mut action, if action_due < next => {
-                        pacer = Pacer::default();
+                        pacer.earliest = None;
                         break;
                     }
                     _ = tokio::time::sleep_until(next) => break,
@@ -740,6 +766,33 @@ mod tests {
             _=run=>(),
             _=tokio::time::sleep(Duration::from_secs(12))=>panic!("stalled"),
         }
+    }
+
+    #[test]
+    fn only_motion_onset_gets_a_short_burst() {
+        let mut p = Pacer::default();
+        let mut t = Instant::now();
+        for ms in [16, 16, 50, 50, 50, 50] {
+            let period = p.interval(t, Duration::from_millis(50), true);
+            let next = p.sent(t, period);
+            assert_eq!(next - t, Duration::from_millis(ms));
+            t = next;
+        }
+        t += Duration::from_millis(200);
+        assert_eq!(
+            p.interval(t, Duration::from_millis(50), true),
+            Duration::from_millis(16)
+        );
+        assert_eq!(
+            p.interval(t, Duration::from_millis(8), true),
+            Duration::from_millis(8)
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "real-time 50 ms TLS motion test"]
+    async fn adaptive_motion_over_tls() {
+        measure_motion(50, None).await;
     }
 
     #[test]

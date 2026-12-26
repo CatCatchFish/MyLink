@@ -3,6 +3,7 @@
 
 use std::collections::HashSet;
 use std::ffi::{c_char, c_int, c_void};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Result};
@@ -105,6 +106,7 @@ extern "C" {
         display_count: *mut u32,
     ) -> i32;
     fn CGWarpMouseCursorPosition(point: CGPoint) -> i32;
+    fn CGCursorIsVisible() -> i32;
     fn CGDisplayHideCursor(display: CGDirectDisplayID) -> i32;
     fn CGDisplayShowCursor(display: CGDirectDisplayID) -> i32;
     fn CGDisplayBounds(display: CGDirectDisplayID) -> CGRect;
@@ -218,7 +220,7 @@ pub fn enumerate_displays() -> Result<DesktopGeometry> {
 pub struct MacInjector {
     source: CGEventSourceRef,
     cursor: Point,
-    cursor_hidden: bool,
+    visibility: Arc<Mutex<crate::visibility::Visibility>>,
     shake: crate::locator::Shake,
     natural_scroll: bool,
     held_keys: HashSet<KeyCode>,
@@ -252,7 +254,7 @@ impl MacInjector {
         Ok(Self {
             source,
             cursor: Point::new(100.0, 100.0),
-            cursor_hidden: false,
+            visibility: Default::default(),
             shake: Default::default(),
             natural_scroll,
             held_keys: HashSet::new(),
@@ -269,27 +271,55 @@ impl MacInjector {
         })
     }
 
-    fn hide_cursor(&mut self) {
-        if self.cursor_hidden {
-            return;
-        }
+    fn hide_once() -> bool {
         let status = unsafe { CGDisplayHideCursor(CGMainDisplayID()) };
-        if status == 0 {
-            self.cursor_hidden = true;
-        } else {
+        if status != 0 {
             warn!("CGDisplayHideCursor failed ({status})");
         }
+        status == 0
     }
 
-    fn show_cursor(&mut self) {
-        if !self.cursor_hidden {
-            return;
-        }
+    fn show_once() -> bool {
         let status = unsafe { CGDisplayShowCursor(CGMainDisplayID()) };
         if status != 0 {
             warn!("CGDisplayShowCursor failed ({status})");
         }
-        self.cursor_hidden = false;
+        status == 0
+    }
+
+    fn hide_cursor(&mut self) {
+        use dispatch2::{
+            DispatchQueue, DispatchQueueGlobalPriority, DispatchTime, GlobalQueueIdentifier,
+        };
+        let generation = self.visibility.lock().unwrap().leave(Self::hide_once);
+        // The last posted movement or a window transition can reveal the
+        // cursor after the hide call returns. No continuous idle polling.
+        let queue = DispatchQueue::global_queue(GlobalQueueIdentifier::Priority(
+            DispatchQueueGlobalPriority::Default,
+        ));
+        for ms in [50, 200] {
+            let weak = Arc::downgrade(&self.visibility);
+            let Ok(time) = DispatchTime::try_from(Duration::from_millis(ms)) else {
+                continue;
+            };
+            let _ = queue.after(time, move || {
+                let Some(state) = weak.upgrade() else { return };
+                let Ok(mut state) = state.lock() else { return };
+                state.verify(
+                    generation,
+                    || unsafe { CGCursorIsVisible() != 0 },
+                    Self::show_once,
+                    || {
+                        enable_background_cursor();
+                        Self::hide_once()
+                    },
+                );
+            });
+        }
+    }
+
+    fn show_cursor(&mut self) {
+        self.visibility.lock().unwrap().restore(Self::show_once);
     }
 
     pub fn focus_enter(&mut self, x: f64, y: f64) {

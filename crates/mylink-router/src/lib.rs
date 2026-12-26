@@ -5,12 +5,60 @@
 //! - Side effects are buffered as `RouterOutput` items drained by the caller.
 
 use std::collections::{HashMap, HashSet};
+use std::time::{Duration, Instant};
 
 use mylink_core::{
     CaptureMode, CapturedEvent, DesktopGeometry, Disposition, EdgeSide, InputEvent, KeyCode,
     KeyMapPreset, MouseButton, Point, Rect,
 };
 use mylink_protocol::WireMessage;
+
+#[derive(Default, Debug, Clone)]
+struct EdgePush {
+    distance: f64,
+    last: Option<Instant>,
+}
+
+impl EdgePush {
+    fn push(
+        &mut self,
+        outward: f64,
+        normal: f64,
+        along: f64,
+        resistance: f64,
+        now: Instant,
+    ) -> bool {
+        if resistance <= 0. {
+            return true;
+        }
+        if self
+            .last
+            .is_none_or(|t| now.duration_since(t) > Duration::from_millis(100))
+        {
+            self.distance = 0.;
+        }
+        self.last = Some(now);
+        // Sliding along the seam should not accumulate tiny outward errors.
+        if normal < 8. && along > normal * 2. {
+            self.distance = 0.;
+            return false;
+        }
+        self.distance += outward;
+        let threshold = if normal < 5. {
+            resistance.max(8.)
+        } else {
+            resistance
+        };
+        self.distance >= threshold
+    }
+}
+
+fn axes(edge: EdgeSide, dx: f64, dy: f64) -> (f64, f64) {
+    match edge {
+        EdgeSide::Left | EdgeSide::Right => (dx.abs(), dy.abs()),
+        _ => (dy.abs(), dx.abs()),
+    }
+}
 
 /// Configuration for the Windows Host router.
 #[derive(Clone, Debug)]
@@ -80,7 +128,7 @@ pub struct HostRouter {
     /// Tracked cursor position on macOS while `remote_focus == true`.
     remote_cursor: Point,
     /// Accumulated outward push against the crossing edge (for edge resistance).
-    edge_push_acc: f64,
+    edge_push: EdgePush,
     /// Track currently pressed physical keys on Windows and where their DOWN was routed.
     pressed_keys: HashMap<KeyCode, KeyRoute>,
     /// Track physical modifier/normal keys currently down (for emergency hotkey detection).
@@ -102,7 +150,7 @@ impl HostRouter {
             remote_focus: false,
             epoch: 0,
             remote_cursor: Point::default(),
-            edge_push_acc: 0.0,
+            edge_push: EdgePush::default(),
             pressed_keys: HashMap::new(),
             physical_down: HashSet::new(),
             pressed_buttons: HashMap::new(),
@@ -124,7 +172,7 @@ impl HostRouter {
 
     pub fn set_paused(&mut self, paused: bool) {
         self.paused = paused;
-        self.edge_push_acc = 0.0;
+        self.edge_push = EdgePush::default();
         if paused && self.remote_focus {
             let return_pos = self.map_mac_to_win_return(self.remote_cursor);
             self.leave_remote(return_pos);
@@ -150,7 +198,7 @@ impl HostRouter {
             0.0
         };
         self.cfg = cfg;
-        self.edge_push_acc = 0.0;
+        self.edge_push = EdgePush::default();
     }
 
     pub fn win_geometry(&self) -> &DesktopGeometry {
@@ -176,7 +224,7 @@ impl HostRouter {
     pub fn on_peer_connected(&mut self, mac_geom: DesktopGeometry) {
         self.mac_geom = Some(mac_geom);
         self.connected = true;
-        self.edge_push_acc = 0.0;
+        self.edge_push = EdgePush::default();
     }
 
     pub fn update_mac_geometry(&mut self, mac_geom: DesktopGeometry) {
@@ -192,7 +240,7 @@ impl HostRouter {
     /// Immediately reclaims local Windows control and clears remote state.
     pub fn on_peer_disconnected(&mut self) {
         self.connected = false;
-        self.edge_push_acc = 0.0;
+        self.edge_push = EdgePush::default();
         if self.remote_focus {
             let return_pos = self.map_mac_to_win_return(self.remote_cursor);
             self.force_local(Some(return_pos), false);
@@ -379,7 +427,7 @@ impl HostRouter {
         if !self.remote_focus {
             // Block edge crossing while any local mouse button is held (e.g., dragging a window).
             if !self.pressed_buttons.is_empty() {
-                self.edge_push_acc = 0.0;
+                self.edge_push = EdgePush::default();
                 return Disposition::Pass;
             }
 
@@ -425,8 +473,14 @@ impl HostRouter {
             };
 
             if outward > 0.0 {
-                self.edge_push_acc += outward;
-                if self.edge_push_acc >= self.cfg.edge_resistance_px {
+                let (normal, along) = axes(self.cfg.mac_edge, dx, dy);
+                if self.edge_push.push(
+                    outward,
+                    normal,
+                    along,
+                    self.cfg.edge_resistance_px,
+                    Instant::now(),
+                ) {
                     let crossing = edge_intersection(u, self.cfg.mac_edge, pos, proposed);
                     if !self
                         .win_geom
@@ -434,7 +488,7 @@ impl HostRouter {
                         .iter()
                         .any(|d| d.bounds.contains(crossing))
                     {
-                        self.edge_push_acc = 0.0;
+                        self.edge_push = EdgePush::default();
                         return Disposition::Pass;
                     }
                     let entry = opposite_edge(
@@ -448,7 +502,7 @@ impl HostRouter {
                     return Disposition::Swallow;
                 }
             } else {
-                self.edge_push_acc = 0.0;
+                self.edge_push = EdgePush::default();
             }
             Disposition::Pass
         } else {
@@ -503,13 +557,19 @@ impl HostRouter {
             };
 
             if overshoot > 0.0 {
-                self.edge_push_acc += overshoot;
+                let (normal, along) = axes(return_edge, dx, dy);
                 let threshold = self.cfg.edge_resistance_px * scale.max(0.5);
                 let crossing =
                     edge_intersection(mac_union, return_edge, self.remote_cursor, raw_next);
                 if !mac.displays.iter().any(|d| d.bounds.contains(crossing)) {
-                    self.edge_push_acc = 0.0;
-                } else if self.edge_push_acc >= threshold {
+                    self.edge_push = EdgePush::default();
+                } else if self.edge_push.push(
+                    overshoot / scale,
+                    normal,
+                    along,
+                    threshold / scale,
+                    Instant::now(),
+                ) {
                     // The last sampled point may still be well inside the Mac.
                     // Finish the move at the seam before releasing focus.
                     self.outputs
@@ -526,7 +586,7 @@ impl HostRouter {
                     return Disposition::Swallow;
                 }
             } else {
-                self.edge_push_acc = 0.0;
+                self.edge_push = EdgePush::default();
             }
 
             let clamped = mac.clamp_to_nearest_display(raw_next);
@@ -546,7 +606,7 @@ impl HostRouter {
     fn enter_remote(&mut self, entry: Point) {
         self.epoch += 1;
         self.remote_focus = true;
-        self.edge_push_acc = 0.0;
+        self.edge_push = EdgePush::default();
         self.remote_cursor = entry;
 
         self.outputs.push(RouterOutput::SetCaptureMode {
@@ -572,7 +632,7 @@ impl HostRouter {
     fn force_local(&mut self, warp_to: Option<Point>, notify_peer: bool) {
         self.epoch += 1;
         self.remote_focus = false;
-        self.edge_push_acc = 0.0;
+        self.edge_push = EdgePush::default();
 
         // FocusLeave releases all remote inputs. Keep swallowing repeats
         // and unmatched releases until the physical key is up.
@@ -779,6 +839,23 @@ mod tests {
             is_primary: true,
         }]);
         (win, mac)
+    }
+
+    #[test]
+    fn edge_filters_grazing_and_stale_pressure_but_accepts_deliberate_pushes() {
+        let now = Instant::now();
+        let mut push = EdgePush::default();
+        for _ in 0..30 {
+            assert!(!push.push(2., 2., 8., 2., now));
+        }
+        assert!(!push.push(4., 4., 0., 2., now));
+        let later = now + Duration::from_millis(150);
+        assert!(!push.push(4., 4., 0., 2., later));
+        assert!(push.push(4., 4., 0., 2., later));
+        assert!(EdgePush::default().push(2., 20., 1., 2., now));
+        assert!(EdgePush::default().push(2., 20., 50., 2., now));
+        assert!(EdgePush::default().push(1., 1., 10., 0., now));
+        assert!(!EdgePush::default().push(10., 20., 1., 12., now));
     }
 
     #[test]
