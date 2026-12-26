@@ -1,7 +1,9 @@
 //! Bidirectional clipboard synchronization (UTF-8 text & PNG images)
-//! with revision-aware polling, chunked streaming, and dual anti-echo protection.
+//! with revision-aware polling, native Windows/macOS image format support,
+//! single image-file fallback, chunked streaming, and dual anti-echo protection.
 
 use std::borrow::Cow;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -15,6 +17,8 @@ use sha2::{Digest, Sha256};
 use tokio::sync::mpsc;
 
 static NEXT_TRANSFER_ID: AtomicU64 = AtomicU64::new(1);
+
+const PNG_SIGNATURE: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
 
 /// Shared clipboard synchronization state for a single live connection.
 pub struct ClipboardSync {
@@ -38,7 +42,7 @@ struct IncomingImage {
 }
 
 impl ClipboardSync {
-    /// Starts a lightweight, revision-aware clipboard watcher (400 ms poll) that streams
+    /// Starts a lightweight, revision-aware clipboard watcher (300 ms poll) that streams
     /// local UTF-8 text and PNG image copies into `outgoing`.
     pub fn start(enabled: Arc<AtomicBool>, outgoing: mpsc::Sender<WireMessage>) -> Self {
         let initially_enabled = enabled.load(Ordering::Acquire);
@@ -71,7 +75,7 @@ impl ClipboardSync {
                 };
 
                 while !stop_bg.load(Ordering::Acquire) {
-                    std::thread::sleep(Duration::from_millis(400));
+                    std::thread::sleep(Duration::from_millis(300));
                     if stop_bg.load(Ordering::Acquire) {
                         break;
                     }
@@ -242,10 +246,16 @@ impl ClipboardSync {
 
     fn apply_remote_image(&self, incoming: IncomingImage) {
         if incoming.data.len() != incoming.total_bytes {
+            tracing::warn!(
+                "Clipboard image size mismatch: got {} expected {}",
+                incoming.data.len(),
+                incoming.total_bytes
+            );
             return;
         }
         let actual: [u8; 32] = Sha256::digest(&incoming.data).into();
         if actual != incoming.expected_sha256 {
+            tracing::warn!("Clipboard image SHA-256 verification failed");
             return;
         }
         let last_hash = self.last_hash.clone();
@@ -254,31 +264,7 @@ impl ClipboardSync {
         let _ = std::thread::Builder::new()
             .name("mylink-clip-img".into())
             .spawn(move || {
-                let Ok(img) = image::load_from_memory_with_format(&data, ImageFormat::Png) else {
-                    return;
-                };
-                let rgba = img.to_rgba8();
-                let (w, h) = (rgba.width() as usize, rgba.height() as usize);
-                let raw = rgba.into_raw();
-                let img_hash = hash_rgba(w, h, &raw);
-                *last_hash.lock().unwrap_or_else(|e| e.into_inner()) = Some(img_hash);
-
-                for attempt in 0..3 {
-                    if let Ok(mut cb) = arboard::Clipboard::new() {
-                        let img_data = arboard::ImageData {
-                            width: w,
-                            height: h,
-                            bytes: Cow::Borrowed(&raw),
-                        };
-                        if cb.set_image(img_data).is_ok() {
-                            record_ignored_revision(&ignored);
-                            break;
-                        }
-                    }
-                    if attempt < 2 {
-                        std::thread::sleep(Duration::from_millis(25));
-                    }
-                }
+                write_remote_png(&data, &last_hash, &ignored);
             });
     }
 
@@ -307,45 +293,327 @@ fn record_ignored_revision(slot: &Arc<Mutex<Option<u64>>>) {
     }
 }
 
-fn snapshot_local_hash(cb: Option<&mut arboard::Clipboard>) -> Option<[u8; 32]> {
-    let board = cb?;
-    if let Ok(text) = board.get_text() {
-        if !text.is_empty() && text.len() <= MAX_CLIPBOARD_TEXT_BYTES {
-            return Some(hash_text(&text));
+#[cfg(target_os = "macos")]
+fn write_remote_png(
+    data: &[u8],
+    last_hash: &Arc<Mutex<Option<[u8; 32]>>>,
+    ignored: &Arc<Mutex<Option<u64>>>,
+) {
+    // Write native `public.png` directly so every macOS app (WeChat, Notes, Preview,
+    // Chrome, Finder, Slack, etc.) can paste immediately without RGBA/TIFF re-encoding.
+    *last_hash.lock().unwrap_or_else(|e| e.into_inner()) = Some(hash_png(data));
+    let wrote_native = objc2::rc::autoreleasepool(|_| {
+        let pb = objc2_app_kit::NSPasteboard::generalPasteboard();
+        pb.clearContents();
+        let ns_data = objc2_foundation::NSData::with_bytes(data);
+        // SAFETY: `NSPasteboardTypePNG` is an immutable AppKit string constant.
+        let png_type = unsafe { objc2_app_kit::NSPasteboardTypePNG };
+        pb.setData_forType(Some(&ns_data), png_type)
+    });
+    if wrote_native {
+        record_ignored_revision(ignored);
+        return;
+    }
+
+    tracing::warn!("macOS NSPasteboardTypePNG write failed; falling back to arboard");
+    write_remote_png_via_arboard(data, last_hash, ignored);
+}
+
+#[cfg(not(target_os = "macos"))]
+fn write_remote_png(
+    data: &[u8],
+    last_hash: &Arc<Mutex<Option<[u8; 32]>>>,
+    ignored: &Arc<Mutex<Option<u64>>>,
+) {
+    write_remote_png_via_arboard(data, last_hash, ignored);
+}
+
+fn write_remote_png_via_arboard(
+    data: &[u8],
+    last_hash: &Arc<Mutex<Option<[u8; 32]>>>,
+    ignored: &Arc<Mutex<Option<u64>>>,
+) {
+    let img = match image::load_from_memory_with_format(data, ImageFormat::Png) {
+        Ok(i) => i,
+        Err(e) => {
+            tracing::warn!("Failed to decode incoming clipboard PNG: {e}");
+            return;
+        }
+    };
+    let rgba = img.to_rgba8();
+    let (w, h) = (rgba.width() as usize, rgba.height() as usize);
+    let raw = rgba.into_raw();
+    *last_hash.lock().unwrap_or_else(|e| e.into_inner()) = Some(hash_rgba(w, h, &raw));
+
+    for attempt in 0..3 {
+        if let Ok(mut cb) = arboard::Clipboard::new() {
+            let img_data = arboard::ImageData {
+                width: w,
+                height: h,
+                bytes: Cow::Borrowed(&raw),
+            };
+            if cb.set_image(img_data).is_ok() {
+                record_ignored_revision(ignored);
+                return;
+            }
+        }
+        if attempt < 2 {
+            std::thread::sleep(Duration::from_millis(25));
         }
     }
-    if let Ok(img) = board.get_image() {
-        if !img.bytes.is_empty() && img.width > 0 && img.height > 0 {
-            return Some(hash_rgba(img.width, img.height, &img.bytes));
+    tracing::warn!("Failed to write incoming image to local clipboard after 3 attempts");
+}
+
+fn snapshot_local_hash(cb: Option<&mut arboard::Clipboard>) -> Option<[u8; 32]> {
+    read_local_payload(cb).map(|p| p.hash())
+}
+
+/// Reads local clipboard content in priority order:
+/// 1. Native PNG bytes (`PNG` / `image/png` on Windows, `NSPasteboardTypePNG` on macOS)
+/// 2. Bitmap image via `arboard` (or Win32 `CF_DIB` fallback for Snipaste / Qt apps)
+/// 3. Single copied image file (`.png` / `.jpg` / `.jpeg` / `.bmp`) via `file_list`
+/// 4. UTF-8 text
+fn read_local_payload(cb: Option<&mut arboard::Clipboard>) -> Option<LocalPayload> {
+    if let Some(png) = read_native_png() {
+        let hash = hash_png(&png);
+        return Some(LocalPayload::Image { hash, png });
+    }
+
+    if let Some(board) = cb {
+        if let Ok(img) = board.get_image() {
+            if !img.bytes.is_empty() && img.width > 0 && img.height > 0 {
+                let mut raw = img.bytes.into_owned();
+                fix_all_zero_alpha(&mut raw);
+                let hash = hash_rgba(img.width, img.height, &raw);
+                if let Some(png) = encode_rgba_png(img.width, img.height, &raw) {
+                    if png.len() <= MAX_CLIPBOARD_IMAGE_BYTES {
+                        return Some(LocalPayload::Image { hash, png });
+                    }
+                }
+            }
+        }
+
+        #[cfg(windows)]
+        if let Some((w, h, mut raw)) = read_windows_cf_dib() {
+            fix_all_zero_alpha(&mut raw);
+            let hash = hash_rgba(w, h, &raw);
+            if let Some(png) = encode_rgba_png(w, h, &raw) {
+                if png.len() <= MAX_CLIPBOARD_IMAGE_BYTES {
+                    return Some(LocalPayload::Image { hash, png });
+                }
+            }
+        }
+
+        if let Ok(files) = board.get().file_list() {
+            if let Some(payload) = read_single_image_file(&files) {
+                return Some(payload);
+            }
+        }
+
+        if let Ok(text) = board.get_text() {
+            if !text.is_empty() && text.len() <= MAX_CLIPBOARD_TEXT_BYTES {
+                return Some(LocalPayload::Text {
+                    hash: hash_text(&text),
+                    text,
+                });
+            }
+        }
+    }
+
+    None
+}
+
+fn is_valid_png_bytes(bytes: &[u8]) -> bool {
+    bytes.len() >= PNG_SIGNATURE.len()
+        && bytes.len() <= MAX_CLIPBOARD_IMAGE_BYTES
+        && &bytes[..PNG_SIGNATURE.len()] == PNG_SIGNATURE
+}
+
+/// Some Windows apps (including Qt5/Snipaste 32-bit `CF_DIB` RGBX captures) leave every
+/// pixel's alpha byte as 0. Normalize fully-transparent bitmaps to opaque so screenshots
+/// never turn invisible on macOS.
+fn fix_all_zero_alpha(rgba: &mut [u8]) {
+    if rgba.len() >= 4
+        && rgba.len() % 4 == 0
+        && rgba.iter().skip(3).step_by(4).all(|&a| a == 0)
+    {
+        for a in rgba.iter_mut().skip(3).step_by(4) {
+            *a = 255;
+        }
+    }
+}
+
+fn read_single_image_file(files: &[std::path::PathBuf]) -> Option<LocalPayload> {
+    if files.len() != 1 {
+        return None;
+    }
+    let path = &files[0];
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())?;
+    let format = match ext.as_str() {
+        "png" => ImageFormat::Png,
+        "jpg" | "jpeg" => ImageFormat::Jpeg,
+        "bmp" => ImageFormat::Bmp,
+        _ => return None,
+    };
+
+    load_image_file_as_png(path, format)
+}
+
+fn load_image_file_as_png(path: &Path, format: ImageFormat) -> Option<LocalPayload> {
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_CLIPBOARD_IMAGE_BYTES as u64 {
+        return None;
+    }
+    let bytes = std::fs::read(path).ok()?;
+    if format == ImageFormat::Png && is_valid_png_bytes(&bytes) {
+        let hash = hash_png(&bytes);
+        return Some(LocalPayload::Image { hash, png: bytes });
+    }
+    let img = image::load_from_memory_with_format(&bytes, format)
+        .or_else(|_| image::load_from_memory(&bytes))
+        .ok()?;
+    let rgba = img.to_rgba8();
+    let (w, h) = (rgba.width() as usize, rgba.height() as usize);
+    let raw = rgba.into_raw();
+    let png = encode_rgba_png(w, h, &raw)?;
+    if png.len() > MAX_CLIPBOARD_IMAGE_BYTES {
+        return None;
+    }
+    let hash = hash_png(&png);
+    Some(LocalPayload::Image { hash, png })
+}
+
+#[cfg(windows)]
+fn read_native_png() -> Option<Vec<u8>> {
+    // Check common Windows PNG clipboard format names used by Snipaste/Qt, Chromium, Office, etc.
+    const FORMATS: [&[u16]; 2] = [
+        &[b'P' as u16, b'N' as u16, b'G' as u16, 0],
+        &[
+            b'i' as u16,
+            b'm' as u16,
+            b'a' as u16,
+            b'g' as u16,
+            b'e' as u16,
+            b'/' as u16,
+            b'p' as u16,
+            b'n' as u16,
+            b'g' as u16,
+            0,
+        ],
+    ];
+
+    use windows_sys::Win32::System::DataExchange::{
+        IsClipboardFormatAvailable, RegisterClipboardFormatW,
+    };
+
+    let _guard = WinClipboardGuard::open()?;
+    for name in FORMATS {
+        // SAFETY: `name` is a valid NUL-terminated UTF-16 string.
+        let fmt = unsafe { RegisterClipboardFormatW(name.as_ptr()) };
+        if fmt != 0 && unsafe { IsClipboardFormatAvailable(fmt) } != 0 {
+            if let Some(bytes) = read_win_clipboard_format_bytes(fmt) {
+                if is_valid_png_bytes(&bytes) {
+                    return Some(bytes);
+                }
+            }
         }
     }
     None
 }
 
-/// Reads local clipboard content: Image -> Text (checked in this order so copied images
-/// that also carry an HTML/URL alt-text still sync as the actual image).
-fn read_local_payload(cb: Option<&mut arboard::Clipboard>) -> Option<LocalPayload> {
-    let board = cb?;
-    if let Ok(img) = board.get_image() {
-        if !img.bytes.is_empty() && img.width > 0 && img.height > 0 {
-            let hash = hash_rgba(img.width, img.height, &img.bytes);
-            if let Some(png) = encode_rgba_png(img.width, img.height, &img.bytes) {
-                if png.len() <= MAX_CLIPBOARD_IMAGE_BYTES {
-                    return Some(LocalPayload::Image { hash, png });
-                }
-            }
-            return None;
-        }
-    }
+#[cfg(windows)]
+fn read_windows_cf_dib() -> Option<(usize, usize, Vec<u8>)> {
+    use image::codecs::bmp::BmpDecoder;
+    use image::{DynamicImage, ImageDecoder};
+    use windows_sys::Win32::System::DataExchange::IsClipboardFormatAvailable;
+    use windows_sys::Win32::System::Ole::CF_DIB;
 
-    let text = board.get_text().ok()?;
-    if text.is_empty() || text.len() > MAX_CLIPBOARD_TEXT_BYTES {
+    let _guard = WinClipboardGuard::open()?;
+    if unsafe { IsClipboardFormatAvailable(CF_DIB as u32) } == 0 {
         return None;
     }
-    Some(LocalPayload::Text {
-        hash: hash_text(&text),
-        text,
+    let bytes = read_win_clipboard_format_bytes(CF_DIB as u32)?;
+    let decoder = BmpDecoder::new_without_file_header(std::io::Cursor::new(&bytes)).ok()?;
+    let (w, h) = decoder.dimensions();
+    let rgba = DynamicImage::from_decoder(decoder).ok()?.into_rgba8();
+    Some((w as usize, h as usize, rgba.into_raw()))
+}
+
+#[cfg(windows)]
+struct WinClipboardGuard;
+
+#[cfg(windows)]
+impl WinClipboardGuard {
+    fn open() -> Option<Self> {
+        use windows_sys::Win32::System::DataExchange::OpenClipboard;
+        for attempt in 0..5 {
+            // SAFETY: null HWND associates the open clipboard with the current task.
+            if unsafe { OpenClipboard(std::ptr::null_mut()) } != 0 {
+                return Some(Self);
+            }
+            if attempt < 4 {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        None
+    }
+}
+
+#[cfg(windows)]
+impl Drop for WinClipboardGuard {
+    fn drop(&mut self) {
+        // SAFETY: Only constructed after `OpenClipboard` succeeded.
+        unsafe {
+            windows_sys::Win32::System::DataExchange::CloseClipboard();
+        }
+    }
+}
+
+#[cfg(windows)]
+fn read_win_clipboard_format_bytes(format: u32) -> Option<Vec<u8>> {
+    use windows_sys::Win32::System::DataExchange::GetClipboardData;
+    use windows_sys::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
+
+    // SAFETY: Caller holds `WinClipboardGuard`. `GetClipboardData` returns an HGLOBAL
+    // owned by the system; we copy out its contents while locked and immediately unlock.
+    unsafe {
+        let handle = GetClipboardData(format);
+        if handle.is_null() {
+            return None;
+        }
+        let size = GlobalSize(handle);
+        if size == 0 || size > MAX_CLIPBOARD_IMAGE_BYTES * 4 {
+            return None;
+        }
+        let ptr = GlobalLock(handle).cast::<u8>();
+        if ptr.is_null() {
+            return None;
+        }
+        let slice = std::slice::from_raw_parts(ptr, size);
+        let out = slice.to_vec();
+        let _ = GlobalUnlock(handle);
+        Some(out)
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn read_native_png() -> Option<Vec<u8>> {
+    objc2::rc::autoreleasepool(|_| {
+        let pb = objc2_app_kit::NSPasteboard::generalPasteboard();
+        // SAFETY: `NSPasteboardTypePNG` is an immutable AppKit string constant.
+        let png_type = unsafe { objc2_app_kit::NSPasteboardTypePNG };
+        let data = pb.dataForType(png_type)?;
+        let bytes = data.to_vec();
+        is_valid_png_bytes(&bytes).then_some(bytes)
     })
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn read_native_png() -> Option<Vec<u8>> {
+    None
 }
 
 fn stream_local_payload(
@@ -411,6 +679,13 @@ fn hash_text(text: &str) -> [u8; 32] {
     h.finalize().into()
 }
 
+fn hash_png(png: &[u8]) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(b"png:");
+    h.update(png);
+    h.finalize().into()
+}
+
 fn hash_rgba(width: usize, height: usize, rgba: &[u8]) -> [u8; 32] {
     let mut h = Sha256::new();
     h.update(b"img:");
@@ -456,6 +731,43 @@ mod tests {
             .to_rgba8();
         assert_eq!(decoded.dimensions(), (2, 2));
         assert_eq!(decoded.as_raw(), &rgba);
+    }
+
+    #[test]
+    fn fixes_all_zero_alpha_rgbx_bitmaps_only() {
+        let mut rgbx = vec![10, 20, 30, 0, 40, 50, 60, 0];
+        fix_all_zero_alpha(&mut rgbx);
+        assert_eq!(rgbx, vec![10, 20, 30, 255, 40, 50, 60, 255]);
+
+        let mut real_alpha = vec![10, 20, 30, 0, 40, 50, 60, 128];
+        fix_all_zero_alpha(&mut real_alpha);
+        assert_eq!(real_alpha, vec![10, 20, 30, 0, 40, 50, 60, 128]);
+    }
+
+    #[test]
+    fn loads_single_jpg_file_as_valid_png_payload() {
+        let tmp = std::env::temp_dir().join(format!(
+            "mylink-clip-test-{}.jpg",
+            std::process::id()
+        ));
+        let img = image::RgbImage::from_pixel(4, 3, image::Rgb([120, 60, 200]));
+        img.save_with_format(&tmp, ImageFormat::Jpeg)
+            .expect("save temp jpg");
+
+        let payload = read_single_image_file(std::slice::from_ref(&tmp))
+            .expect("single jpg should convert to png");
+        let _ = std::fs::remove_file(&tmp);
+
+        match payload {
+            LocalPayload::Image { png, .. } => {
+                assert!(is_valid_png_bytes(&png));
+                let decoded = image::load_from_memory_with_format(&png, ImageFormat::Png)
+                    .expect("valid png");
+                assert_eq!(decoded.width(), 4);
+                assert_eq!(decoded.height(), 3);
+            }
+            LocalPayload::Text { .. } => panic!("expected image payload"),
+        }
     }
 
     #[test]

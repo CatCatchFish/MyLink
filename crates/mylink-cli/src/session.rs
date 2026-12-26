@@ -136,6 +136,12 @@ async fn send_input(
             },
         };
         let ping = matches!(msg, Ping { .. });
+        if is_clipboard_frame(&msg) {
+            timeout(WRITE_LIMIT, writer.send_msg(&msg))
+                .await
+                .context("clipboard write stalled")??;
+            continue;
+        }
         if batch.is_zero() {
             if matches!(msg, PointerMove { .. }) {
                 due = Some(Instant::now() + Duration::from_millis(8));
@@ -162,9 +168,25 @@ async fn send_input(
             let now = Instant::now();
             let next = pacer.sent(now, batch);
             release_due = Some(now + batch);
-            tokio::select! {
-                _ = tokio::time::sleep_until(next) => {}
-                _ = queue.wait_for_focus() => pacer = Pacer::default(),
+            loop {
+                let clip_msg = tokio::select! {
+                    biased;
+                    _ = queue.wait_for_focus() => {
+                        pacer = Pacer::default();
+                        break;
+                    }
+                    _ = tokio::time::sleep_until(next) => break,
+                    clip = clip_rx.recv(), if clip_open => match clip {
+                        Some(m) => m,
+                        None => {
+                            clip_open = false;
+                            continue;
+                        }
+                    },
+                };
+                timeout(WRITE_LIMIT, writer.send_msg(&clip_msg))
+                    .await
+                    .context("clipboard write stalled")??;
             }
         }
     }

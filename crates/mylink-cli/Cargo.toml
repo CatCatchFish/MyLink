@@ -21,7 +21,7 @@ mylink-input.workspace = true
 anyhow.workspace = true
 arboard = { version = "3", default-features = false, features = ["image-data"] }
 clap.workspace = true
-image = { version = "0.25", default-features = false, features = ["png"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp"] }
 sha2.workspace = true
 tokio.workspace = true
 tracing = { workspace = true }
@@ -31,7 +31,13 @@ tracing-subscriber = { workspace = true }
 rand.workspace = true
 objc2 = "0.6"
 objc2-app-kit = { version = "0.3", default-features = false, features = ["NSPasteboard"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["NSData"] }
 
 [target.'cfg(windows)'.dependencies]
 mylink-router.workspace = true
-windows-sys = { version = "0.59", features = ["Win32_System_DataExchange"] }
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_System_DataExchange",
+    "Win32_System_Memory",
+    "Win32_System_Ole",
+] }
