@@ -23,7 +23,12 @@ impl ClipboardSync {
         enabled: Arc<AtomicBool>,
         outgoing: mpsc::Sender<WireMessage>,
     ) -> Self {
-        let initial_hash = read_local_text().map(|t| hash_text(&t));
+        let initially_enabled = enabled.load(Ordering::Acquire);
+        let initial_hash = if initially_enabled {
+            read_local_text().map(|t| hash_text(&t))
+        } else {
+            None
+        };
         let last_hash = Arc::new(Mutex::new(initial_hash));
         let stop = Arc::new(AtomicBool::new(false));
 
@@ -34,8 +39,9 @@ impl ClipboardSync {
         let _ = std::thread::Builder::new()
             .name("mylink-clipboard".into())
             .spawn(move || {
-                let mut cb = arboard::Clipboard::new().ok();
-                let mut was_enabled = enabled_bg.load(Ordering::Acquire);
+                let mut cb = None;
+                let mut was_enabled = initially_enabled;
+                let mut last_revision = None;
                 while !stop_bg.load(Ordering::Acquire) {
                     std::thread::sleep(Duration::from_millis(400));
                     if stop_bg.load(Ordering::Acquire) {
@@ -44,6 +50,13 @@ impl ClipboardSync {
                     let now_enabled = enabled_bg.load(Ordering::Acquire);
                     if !now_enabled {
                         was_enabled = false;
+                        last_revision = None;
+                        cb = None;
+                        continue;
+                    }
+                    // Sample before reading so changes during the read get a second pass.
+                    let revision = clipboard_revision();
+                    if revision.is_some() && last_revision == revision {
                         continue;
                     }
                     if cb.is_none() {
@@ -52,19 +65,20 @@ impl ClipboardSync {
                     let Some(board) = cb.as_mut() else {
                         continue;
                     };
+                    let text = board.get_text();
+                    if text.is_ok() || matches!(text, Err(arboard::Error::ContentNotAvailable)) {
+                        last_revision = revision;
+                    }
                     if !was_enabled {
-                        // Re-enabled: snapshot current clipboard so items copied while disabled aren't sent.
+                        // Snapshot on re-enable without forwarding copies made while disabled.
                         was_enabled = true;
-                        let snap_hash = board
-                            .get_text()
-                            .ok()
+                        let snap_hash = text.ok()
                             .filter(|t| !t.is_empty() && t.len() <= MAX_CLIPBOARD_TEXT_BYTES)
                             .map(|t| hash_text(&t));
-                        let mut guard = hash_bg.lock().unwrap_or_else(|e| e.into_inner());
-                        *guard = snap_hash;
+                        *hash_bg.lock().unwrap_or_else(|e| e.into_inner()) = snap_hash;
                         continue;
                     }
-                    let Ok(text) = board.get_text() else {
+                    let Ok(text) = text else {
                         continue;
                     };
                     if text.is_empty() || text.len() > MAX_CLIPBOARD_TEXT_BYTES {
@@ -150,4 +164,25 @@ fn read_local_text() -> Option<String> {
 
 fn hash_text(text: &str) -> [u8; 32] {
     Sha256::digest(text.as_bytes()).into()
+}
+
+// No revision information means fall back to the content hash on every poll.
+#[cfg(windows)]
+fn clipboard_revision() -> Option<u64> {
+    // SAFETY: no pointer arguments, zero indicates unavailable clipboard access.
+    let n = unsafe { windows_sys::Win32::System::DataExchange::GetClipboardSequenceNumber() };
+    (n != 0).then_some(u64::from(n))
+}
+
+#[cfg(target_os = "macos")]
+fn clipboard_revision() -> Option<u64> {
+    objc2::rc::autoreleasepool(|_| {
+        let n = objc2_app_kit::NSPasteboard::generalPasteboard().changeCount();
+        u64::try_from(n).ok()
+    })
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn clipboard_revision() -> Option<u64> {
+    None
 }

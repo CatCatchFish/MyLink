@@ -28,6 +28,9 @@ tracing-subscriber = { workspace = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 rand.workspace = true
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = ["NSPasteboard"] }
 
 [target.'cfg(windows)'.dependencies]
 mylink-router.workspace = true
+windows-sys = { version = "0.59", features = ["Win32_System_DataExchange"] }

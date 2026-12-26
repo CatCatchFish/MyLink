@@ -67,7 +67,8 @@ fn landscape(mac: bool) -> image::RgbImage {
 impl LayoutCanvasState {
     fn refresh(&mut self, ctx: &egui::Context, snap: &StatusSnapshot) {
         let session = snap.connected_since.filter(|_| snap.connected);
-        if self.local.is_none() || self.session != session {
+        // A slow wallpaper provider must not spawn overlapping decoders on reconnect.
+        if self.pending.is_none() && (self.local.is_none() || self.session != session) {
             self.session = session;
             if self.local.is_none() {
                 self.local = Some(upload(ctx, "Windows", landscape(false)));

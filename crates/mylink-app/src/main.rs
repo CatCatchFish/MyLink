@@ -50,6 +50,7 @@ struct TrayState {
     last_connected: bool,
     primary_item: MenuItem,
     last_primary_label: String,
+    last_tooltip: String,
 }
 
 impl TrayState {
@@ -192,6 +193,7 @@ impl TrayState {
             last_connected: false,
             primary_item,
             last_primary_label: primary_label.to_string(),
+            last_tooltip: String::new(),
         })
     }
 
@@ -202,7 +204,9 @@ impl TrayState {
                 let _ = self.tray.set_icon(Some(ic));
             }
         }
-        let _ = self.tray.set_tooltip(Some(tooltip));
+        if self.last_tooltip != tooltip && self.tray.set_tooltip(Some(tooltip)).is_ok() {
+            tooltip.clone_into(&mut self.last_tooltip);
+        }
         if self.last_primary_label != primary_label {
             self.primary_item.set_text(primary_label);
             self.last_primary_label = primary_label.to_string();
@@ -454,6 +458,14 @@ impl Drop for MyLinkDesktopApp {
 }
 
 impl eframe::App for MyLinkDesktopApp {
+    fn raw_input_hook(&mut self, _: &egui::Context, input: &mut egui::RawInput) {
+        // Limit the initial glyph atlas width on GPUs advertising 16K textures.
+        // The atlas grows vertically as needed, with no change to glyph resolution.
+        if let Some(limit) = &mut input.max_texture_side {
+            *limit = (*limit).min(2048);
+        }
+    }
+
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.handle_tray_events(ctx);
 
@@ -1495,8 +1507,14 @@ fn friendly_error(raw: &str) -> String {
     }
 }
 
-/// Loads system CJK font so Chinese UI labels render crisply on Windows and macOS.
-fn install_cjk_fonts(ctx: &egui::Context) {
+// egui borrows static font bytes, but clones an owned Vec for each font
+// implementation. Keep one read-only mapping for all DPI and theme changes.
+fn system_cjk_font() -> Option<&'static [u8]> {
+    static FONT: std::sync::OnceLock<Option<memmap2::Mmap>> = std::sync::OnceLock::new();
+    FONT.get_or_init(map_system_font).as_deref()
+}
+
+fn map_system_font() -> Option<memmap2::Mmap> {
     #[cfg(windows)]
     let candidates = [
         r"C:\Windows\Fonts\msyh.ttc",
@@ -1514,25 +1532,63 @@ fn install_cjk_fonts(ctx: &egui::Context) {
     #[cfg(not(any(windows, target_os = "macos")))]
     let candidates: [&str; 0] = [];
 
-    for path in candidates {
-        if let Ok(bytes) = std::fs::read(path) {
-            let mut fonts = FontDefinitions::default();
-            fonts
-                .font_data
-                .insert("cjk".to_owned(), FontData::from_owned(bytes).into());
-            fonts
-                .families
-                .entry(FontFamily::Proportional)
-                .or_default()
-                .insert(0, "cjk".to_owned());
-            fonts
-                .families
-                .entry(FontFamily::Monospace)
-                .or_default()
-                .push("cjk".to_owned());
-            ctx.set_fonts(fonts);
-            break;
+    candidates.into_iter().find_map(|path| {
+        let mut options = std::fs::File::options();
+        options.read(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            // FILE_SHARE_READ | FILE_SHARE_DELETE. Deny in-place writes.
+            options.share_mode(1 | 4);
         }
+        let file = options.open(path).ok()?;
+        // SAFETY: only fixed, OS-managed fonts. macOS uses the sealed system
+        // volume and Windows disallows writes while a read-only view is mapped.
+        unsafe { memmap2::Mmap::map(&file) }.ok()
+    })
+}
+
+fn install_cjk_fonts(ctx: &egui::Context) {
+    let Some(bytes) = system_cjk_font() else {
+        return;
+    };
+    let mut fonts = FontDefinitions::default();
+    fonts
+        .font_data
+        .insert("cjk".to_owned(), FontData::from_static(bytes).into());
+    fonts
+        .families
+        .entry(FontFamily::Proportional)
+        .or_default()
+        .insert(0, "cjk".to_owned());
+    fonts
+        .families
+        .entry(FontFamily::Monospace)
+        .or_default()
+        .push("cjk".to_owned());
+    ctx.set_fonts(fonts);
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+#[test]
+fn system_font_is_shared_across_ui_scales() {
+    // Windows installations without a Chinese language pack use egui defaults.
+    #[cfg(windows)]
+    if system_cjk_font().is_none() {
+        return;
+    }
+    let bytes = system_cjk_font().expect("system CJK font");
+    assert!(std::ptr::eq(bytes, system_cjk_font().unwrap()));
+    let ctx = egui::Context::default();
+    install_cjk_fonts(&ctx);
+    for scale in [1.0, 2.0, 1.5] {
+        ctx.set_pixels_per_point(scale);
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            ctx.fonts(|fonts| {
+                let id = egui::FontId::proportional(15.);
+                assert!("连接偏好".chars().all(|ch| fonts.has_glyph(&id, ch)));
+            });
+        });
     }
 }
 

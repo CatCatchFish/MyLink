@@ -10,7 +10,8 @@ fn read_image(path: &Path) -> Option<DynamicImage> {
     let mut limits = Limits::default();
     limits.max_image_width = Some(10_240);
     limits.max_image_height = Some(10_240);
-    limits.max_alloc = Some(160 * 1024 * 1024);
+    // Full-size fallback is reserved for small files when the OS has no thumbnail.
+    limits.max_alloc = Some(16 * 1024 * 1024);
     reader.limits(limits);
     reader.decode().ok()
 }
@@ -49,7 +50,7 @@ pub fn thumbnail(path: &Path) -> Option<Vec<u8>> {
         .and_then(|_| read_image(&file));
     let _ = std::fs::remove_file(file);
     let _ = std::fs::remove_dir(dir);
-    let rgb = image?.to_rgb8();
+    let rgb = image?.into_rgb8();
     let mut jpeg = Vec::new();
     image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 76)
         .encode_image(&rgb)
@@ -76,11 +77,76 @@ pub fn windows_preview() -> Option<image::RgbImage> {
     if ok != 0 {
         let n = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
         let path = std::ffi::OsString::from_wide(&buf[..n]);
-        if let Some(img) = read_image(Path::new(&path)) {
-            return Some(img.thumbnail(480, 480).to_rgb8());
+        let path = Path::new(&path);
+        if let Some(img) = shell_thumbnail(path).or_else(|| read_image(path)) {
+            return Some(if img.width().max(img.height()) > 480 {
+                img.thumbnail(480, 480).into_rgb8()
+            } else {
+                img.into_rgb8()
+            });
         }
     }
     None
+}
+
+// Called on the wallpaper worker. Ask Windows for a small encoded image
+// instead of allocating a full 4K/8K pixel buffer in the desktop process.
+#[cfg(windows)]
+fn shell_thumbnail(path: &Path) -> Option<DynamicImage> {
+    use windows::core::HSTRING;
+    use windows::Storage::{
+        FileProperties::{ThumbnailMode, ThumbnailOptions, ThumbnailType},
+        StorageFile,
+        Streams::DataReader,
+    };
+    use windows::Win32::System::WinRT::{RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED};
+
+    struct Apartment;
+    impl Drop for Apartment {
+        fn drop(&mut self) {
+            // SAFETY: paired with successful initialization on this worker.
+            unsafe { RoUninitialize() };
+        }
+    }
+    if !path.is_absolute() || !path.is_file() {
+        return None;
+    }
+    // SAFETY: this dedicated std::thread has no existing apartment.
+    unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.ok()?;
+    let _apartment = Apartment;
+    let file = StorageFile::GetFileFromPathAsync(&HSTRING::from(path.as_os_str()))
+        .ok()?
+        .get()
+        .ok()?;
+    let thumb = file
+        .GetThumbnailAsync(
+            ThumbnailMode::PicturesView,
+            480,
+            ThumbnailOptions::ResizeThumbnail,
+        )
+        .ok()?
+        .get()
+        .ok()?;
+    let len = thumb.Size().ok()?;
+    if thumb.Type().ok()? != ThumbnailType::Image || !(1..=2_097_152).contains(&len) {
+        return None;
+    }
+    let stream = thumb.GetInputStreamAt(0).ok()?;
+    let reader = DataReader::CreateDataReader(&stream).ok()?;
+    if reader.LoadAsync(len as u32).ok()?.get().ok()? != len as u32 {
+        return None;
+    }
+    let mut bytes = vec![0; len as usize];
+    reader.ReadBytes(&mut bytes).ok()?;
+    let mut decoder = ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?;
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(1024);
+    limits.max_image_height = Some(1024);
+    limits.max_alloc = Some(6 * 1024 * 1024);
+    decoder.limits(limits);
+    decoder.decode().ok()
 }
 
 #[cfg(any(windows, test))]
@@ -95,7 +161,7 @@ pub fn decode_preview(bytes: &[u8]) -> Option<image::RgbImage> {
     limits.max_image_height = Some(400);
     limits.max_alloc = Some(4 * 1024 * 1024);
     reader.limits(limits);
-    Some(reader.decode().ok()?.to_rgb8())
+    Some(reader.decode().ok()?.into_rgb8())
 }
 
 #[cfg(all(test, target_os = "macos"))]
