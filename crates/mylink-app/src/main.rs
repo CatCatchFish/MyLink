@@ -1996,7 +1996,7 @@ fn init_error_logging() {
         .with_ansi(false)
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
-                tracing_subscriber::EnvFilter::new("error,mylink_app=warn,mylink_net=warn")
+                tracing_subscriber::EnvFilter::new("error,mylink_app=warn,mylink_net=warn,mylink_cli::session=warn")
             }),
         )
         .with_writer(move || LazyErrorFileWriter {

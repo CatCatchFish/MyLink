@@ -46,15 +46,9 @@ impl ClipboardSync {
     /// local UTF-8 text and PNG image copies into `outgoing`.
     pub fn start(enabled: Arc<AtomicBool>, outgoing: mpsc::Sender<WireMessage>) -> Self {
         let initially_enabled = enabled.load(Ordering::Acquire);
-        let initial_revision = clipboard_revision();
-        let initial_hash = if initially_enabled {
-            let mut cb = arboard::Clipboard::new().ok();
-            snapshot_local_hash(cb.as_mut())
-        } else {
-            None
-        };
-
-        let last_hash = Arc::new(Mutex::new(initial_hash));
+        // Never read/encode the current clipboard on the TLS session task.
+        // A revision is enough to skip the pre-connection clipboard entirely.
+        let last_hash = Arc::new(Mutex::new(None));
         let ignored_revision = Arc::new(Mutex::new(None));
         let stop = Arc::new(AtomicBool::new(false));
 
@@ -68,11 +62,16 @@ impl ClipboardSync {
             .spawn(move || {
                 let mut cb: Option<arboard::Clipboard> = None;
                 let mut was_enabled = initially_enabled;
-                let mut last_revision = if initially_enabled {
-                    initial_revision
-                } else {
-                    None
-                };
+                let mut last_revision = initially_enabled.then(clipboard_revision).flatten();
+                if initially_enabled && last_revision.is_none() {
+                    cb = arboard::Clipboard::new().ok();
+                    let snapshot = snapshot_local_hash(cb.as_mut());
+                    // An inbound copy may already have updated the anti-echo hash.
+                    let mut hash = hash_bg.lock().unwrap_or_else(|e| e.into_inner());
+                    if hash.is_none() {
+                        *hash = snapshot;
+                    }
+                }
 
                 while !stop_bg.load(Ordering::Acquire) {
                     std::thread::sleep(Duration::from_millis(300));

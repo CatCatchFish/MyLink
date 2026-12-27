@@ -3,11 +3,57 @@ use anyhow::{bail, Context, Result};
 use mylink_net::WireChannel;
 use mylink_protocol::WireMessage::{self, *};
 use mylink_protocol::MAX_CLIPBOARD_TEXT_BYTES;
+#[cfg(any(windows, test))]
+use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::sync::mpsc;
 use tokio::time::{timeout, Duration, Instant};
 
 pub const LIVENESS: Duration = Duration::from_secs(12);
 const WRITE_LIMIT: Duration = Duration::from_secs(3);
+
+// A validated frame proves forward progress, but must not mask a broken
+// reverse path forever. Silence still expires after exactly one idle period.
+struct Watchdog {
+    idle: Duration,
+    heartbeat: Instant,
+    last_frame: Instant,
+}
+
+impl Watchdog {
+    fn new(idle: Duration) -> Self {
+        let now = Instant::now();
+        Self {
+            idle,
+            heartbeat: now,
+            last_frame: now,
+        }
+    }
+
+    fn deadline(&self) -> Instant {
+        (self.last_frame + self.idle).min(self.heartbeat + self.idle + self.idle / 2)
+    }
+
+    async fn read(
+        &mut self,
+        reader: &mut mylink_net::WireReader,
+        label: &str,
+    ) -> Result<WireMessage> {
+        let deadline = self.deadline();
+        // timeout_at alone also accepts an immediately-ready frame after expiry.
+        if Instant::now() < deadline {
+            if let Ok(result) = tokio::time::timeout_at(deadline, reader.recv_msg()).await {
+                let msg = result?;
+                self.last_frame = Instant::now();
+                return Ok(msg);
+            }
+        }
+        bail!(
+            "{label} (heartbeat_ms={}, inbound_idle_ms={})",
+            self.heartbeat.elapsed().as_millis(),
+            self.last_frame.elapsed().as_millis()
+        )
+    }
+}
 
 fn is_clipboard_frame(msg: &WireMessage) -> bool {
     matches!(
@@ -43,19 +89,21 @@ pub async fn host_with_preview(
 ) -> Result<()> {
     let mut preview = channel.supports_preview.then_some(on_preview);
     let (mut reader, mut writer) = channel.split();
+    let acknowledged = AtomicU64::new(0);
     // Neither half is cancelled mid-frame unless the entire socket is dropped.
     let receive = async {
         let mut last = 0;
-        let mut deadline = Instant::now() + LIVENESS;
+        let mut watch = Watchdog::new(LIVENESS);
         loop {
-            match tokio::time::timeout_at(deadline, reader.recv_msg())
-                .await
-                .context("no Pong for 12s")??
+            match watch
+                .read(&mut reader, "no Pong: heartbeat expired")
+                .await?
             {
                 Pong { seq } if seq > last => {
                     tracing::debug!("Pong seq={seq}");
                     last = seq;
-                    deadline = Instant::now() + LIVENESS;
+                    watch.heartbeat = watch.last_frame;
+                    acknowledged.store(seq, Ordering::Relaxed);
                 }
                 DisplayUpdate { displays } if !displays.is_empty() => {
                     update(mylink_core::DesktopGeometry::new(displays))
@@ -79,7 +127,7 @@ pub async fn host_with_preview(
     };
     let result = tokio::select! {
         result = receive => result,
-        result = send_input(&mut writer, queue, batch, clip_rx) => result,
+        result = send_input(&mut writer, queue, batch, clip_rx, &acknowledged) => result,
     };
     #[cfg(windows)]
     if result.is_err() {
@@ -132,6 +180,7 @@ async fn send_input(
     queue: &InputQueue,
     batch: Duration,
     mut clip_rx: mpsc::Receiver<WireMessage>,
+    acknowledged: &AtomicU64,
 ) -> Result<()> {
     let mut frames = Vec::new();
     let mut bytes = Vec::new();
@@ -140,14 +189,17 @@ async fn send_input(
     let mut seq = 0;
     let mut due = None;
     let mut pacer = Pacer::default();
+    let mut congested = false;
     let mut release_due = None;
     let mut clip_open = true;
     loop {
+        // Leave queued clipboard chunks intact while a heartbeat is overdue.
+        // The bounded channel backpressures only the clipboard worker.
         let msg = tokio::select! {
             biased;
             _ = tick.tick() => { seq += 1; Ping { seq } }
             msg = queue.next_for_send(due, release_due) => msg,
-            clip = clip_rx.recv(), if clip_open => match clip {
+            clip = clip_rx.recv(), if clip_open && !congested => match clip {
                 Some(m) => m,
                 None => {
                     clip_open = false;
@@ -180,6 +232,16 @@ async fn send_input(
                 .context("batch write stalled")??;
         }
         if ping {
+            // At least one earlier ping is still outstanding after two seconds.
+            let ack = acknowledged.load(Ordering::Relaxed);
+            let delayed = seq.saturating_sub(ack) > 1;
+            if delayed != congested {
+                congested = delayed;
+                pacer = Pacer::default();
+                tracing::warn!(
+                    "Heartbeat pacing changed: congested={delayed} sent={seq} ack={ack}"
+                );
+            }
             tracing::debug!("Ping flushed seq={seq}");
             #[cfg(windows)]
             tracing::debug!("TCP {}", writer.tcp_stats());
@@ -191,7 +253,10 @@ async fn send_input(
                 continue;
             }
             let motion = frames.iter().any(|m| matches!(m, PointerMove { .. }));
-            let period = pacer.interval(now, batch, motion);
+            let mut period = pacer.interval(now, batch, motion);
+            if congested && motion {
+                period = period.max(Duration::from_millis(48));
+            }
             let next = pacer.sent(now, period);
             // Bound key and click latency without increasing the steady
             // pointer send rate. Keep this future alive across clipboard chunks.
@@ -211,7 +276,7 @@ async fn send_input(
                         break;
                     }
                     _ = tokio::time::sleep_until(next) => break,
-                    clip = clip_rx.recv(), if clip_open => match clip {
+                    clip = clip_rx.recv(), if clip_open && !congested => match clip {
                         Some(m) => m,
                         None => {
                             clip_open = false;
@@ -243,14 +308,12 @@ pub async fn receiver(
     let receive = async {
         let mut active = None;
         let mut latest = 0;
-        let mut deadline = Instant::now() + idle;
+        let mut watch = Watchdog::new(idle);
         loop {
-            let msg = tokio::time::timeout_at(deadline, reader.recv_msg())
-                .await
-                .context("host heartbeat expired")??;
+            let msg = watch.read(&mut reader, "host heartbeat expired").await?;
             match msg {
                 Ping { seq } => {
-                    deadline = Instant::now() + idle;
+                    watch.heartbeat = watch.last_frame;
                     pong_tx
                         .send(Pong { seq })
                         .await
@@ -371,6 +434,95 @@ mod tests {
             result = host_with_preview(host,&out,Duration::ZERO,unused_clip(),|_|{},|_|panic!("clipboard changed"),|jpeg|done.send(jpeg).unwrap()) => panic!("{result:?}"),
             result = receiver(mac,&input,LIVENESS,rx,|_|{}) => panic!("{result:?}"),
             _ = exercise => {}
+        }
+    }
+
+    #[test]
+    fn data_buys_bounded_grace_but_silence_does_not() {
+        let mut w = Watchdog::new(LIVENESS);
+        let start = w.heartbeat;
+        assert_eq!(w.deadline(), start + LIVENESS);
+        w.last_frame = start + Duration::from_secs(2);
+        assert_eq!(w.deadline(), start + Duration::from_secs(14));
+        w.last_frame = start + Duration::from_secs(17);
+        assert_eq!(w.deadline(), start + Duration::from_secs(18));
+        w.heartbeat = w.last_frame;
+        assert_eq!(w.deadline(), start + Duration::from_secs(29));
+    }
+
+    #[tokio::test]
+    async fn delayed_heartbeat_survives_active_input_then_silence_expires() {
+        let (mut host, mac) = pair().await;
+        let queue = InputQueue::default();
+        let exercise = async {
+            host.send_msg(&FocusEnter {
+                epoch: 1,
+                x: 0.,
+                y: 0.,
+            })
+            .await
+            .unwrap();
+            for x in 1..=5 {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                host.send_msg(&PointerMove {
+                    epoch: 1,
+                    x: x as f64,
+                    y: 0.,
+                    dx: 1.,
+                    dy: 0.,
+                })
+                .await
+                .unwrap();
+            }
+            host.send_msg(&Ping { seq: 1 }).await.unwrap();
+            assert_eq!(host.recv_msg().await.unwrap(), Pong { seq: 1 });
+            Instant::now()
+        };
+        let run = receiver(
+            mac,
+            &queue,
+            Duration::from_millis(220),
+            unused_clip(),
+            |_| {},
+        );
+        let (result, pong) = timeout(Duration::from_secs(3), async {
+            tokio::join!(run, exercise)
+        })
+        .await
+        .unwrap();
+        assert!(result.unwrap_err().to_string().contains("heartbeat"));
+        assert!(pong.elapsed() >= Duration::from_millis(180));
+    }
+
+    #[tokio::test]
+    #[ignore = "real-time missed heartbeat and congestion recovery"]
+    async fn missing_pong_pauses_clipboard_without_blocking_focus() {
+        let (client, mut server) = pair().await;
+        let tx = InputQueue::default();
+        let (clips, rx) = mpsc::channel(1);
+        let exercise = async {
+            assert_eq!(server.recv_msg().await.unwrap(), Ping { seq: 1 });
+            // Deliberately withhold the first Pong.
+            assert_eq!(server.recv_msg().await.unwrap(), Ping { seq: 2 });
+            let clip = ClipboardText {
+                text: "deferred".into(),
+            };
+            clips.send(clip.clone()).await.unwrap();
+            let enter = FocusEnter {
+                epoch: 1,
+                x: 0.,
+                y: 0.,
+            };
+            tx.push(enter.clone()).unwrap();
+            assert_eq!(server.recv_msg().await.unwrap(), enter);
+            server.send_msg(&Pong { seq: 2 }).await.unwrap();
+            assert_eq!(server.recv_msg().await.unwrap(), Ping { seq: 3 });
+            assert_eq!(server.recv_msg().await.unwrap(), clip);
+        };
+        tokio::select! {
+            e = host(client, &tx, Duration::from_millis(16), rx, |_| {}, |_| {}) => panic!("{e:?}"),
+            _ = exercise => (),
+            _ = tokio::time::sleep(Duration::from_secs(8)) => panic!("no recovery"),
         }
     }
 
