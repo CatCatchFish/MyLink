@@ -69,6 +69,25 @@ impl ServiceTask {
     }
 }
 
+/// One cancellable sleep per failed attempt. A successful handshake clears
+/// the previous outage so the next disconnect gets a quick first retry.
+#[cfg(any(windows, test))]
+#[derive(Default)]
+struct RetryDelay(usize);
+
+#[cfg(any(windows, test))]
+impl RetryDelay {
+    fn next(&mut self) -> std::time::Duration {
+        const SECONDS: [u64; 5] = [1, 2, 4, 8, 12];
+        let delay = SECONDS[self.0];
+        self.0 = (self.0 + 1).min(SECONDS.len() - 1);
+        std::time::Duration::from_secs(delay)
+    }
+    fn connected(&mut self) {
+        self.0 = 0;
+    }
+}
+
 /// Detects primary LAN IPv4 address without external dependencies.
 pub fn detect_local_ipv4s() -> Vec<String> {
     let mut ips = Vec::new();
@@ -301,6 +320,7 @@ impl ServiceController {
                 }
             };
             let _ = capture_slot.set(Arc::downgrade(&capture));
+            let mut retry = RetryDelay::default();
 
             loop {
                 if stop_rx.try_recv().is_ok() {
@@ -323,15 +343,16 @@ impl ServiceController {
                         match found {
                             Ok(peer) => peer.addresses,
                             Err(e) => {
+                                let delay = retry.next();
                                 {
                                     let mut st = status.lock().unwrap();
-                                    st.status_text = "未发现 Mac，2 秒后重试...".into();
+                                    st.status_text = format!("未发现 Mac，{} 秒后重试...", delay.as_secs());
                                     st.last_error = Some(format!("{e}"));
                                 }
                                 notify_tray();
                                 tokio::select! {
                                     _ = &mut stop_rx => break,
-                                    _ = tokio::time::sleep(Duration::from_secs(2)) => continue,
+                                    _ = tokio::time::sleep(delay) => continue,
                                 }
                             }
                         }
@@ -352,10 +373,11 @@ impl ServiceController {
                 let channel = match ch_res {
                     Ok(ch) => ch,
                     Err(e) => {
+                        let delay = retry.next();
                         {
                             let mut st = status.lock().unwrap();
                             st.connected = false;
-                            st.status_text = "连接失败，2 秒后重试...".into();
+                            st.status_text = format!("连接失败，{} 秒后重试...", delay.as_secs());
                             let reason = format!("{e:#}");
                             if st.last_error.as_ref() != Some(&reason) {
                                 tracing::warn!("Connection to {target_addr} failed: {reason}");
@@ -365,11 +387,12 @@ impl ServiceController {
                         notify_tray();
                         tokio::select! {
                             _ = &mut stop_rx => break,
-                            _ = tokio::time::sleep(Duration::from_secs(2)) => continue,
+                            _ = tokio::time::sleep(delay) => continue,
                         }
                     }
                 };
 
+                retry.connected();
                 let mac_geom = mylink_core::DesktopGeometry::new(channel.peer_displays.clone());
                 {
                     let mut st = status.lock().unwrap();
@@ -429,6 +452,7 @@ impl ServiceController {
                     break;
                 }
 
+                let delay = retry.next();
                 {
                     let mut st = status.lock().unwrap();
                     st.remote_focus = false;
@@ -437,12 +461,12 @@ impl ServiceController {
                     } else {
                         st.connected = false;
                     }
-                    st.status_text = "连接已断开，2 秒后自动重连...".into();
+                    st.status_text = format!("连接已断开，{} 秒后重试...", delay.as_secs());
                 }
                 notify_tray();
                 tokio::select! {
                     _ = &mut stop_rx => break,
-                    _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+                    _ = tokio::time::sleep(delay) => {}
                 }
             }
 
@@ -592,8 +616,12 @@ impl ServiceController {
             use mylink_protocol::WireMessage;
             use std::time::Duration;
 
-            let _mdns = mylink_net::MdnsAdvertiser::start(port)
+            let advertise = || mylink_net::MdnsAdvertiser::start(port)
                 .inspect_err(|e| tracing::warn!("mDNS advertisement failed: {e:#}")).ok();
+            let mut mdns = advertise();
+            let mut idle = crate::power::IdleGuard::default();
+            let mut refresh_at = None;
+            let mut refresh_delay = 2;
             let acceptor = listener.acceptor();
             let cert_sha256 = listener.cert_sha256();
 
@@ -672,6 +700,55 @@ impl ServiceController {
                         let _ = worker.join();
                         break;
                     }
+                    _ = crate::power::WAKE.notified() => {
+                        // The wildcard listener survives sleep. Discard old TLS state
+                        // and accept immediately even if Wi-Fi is still associating.
+                        handshakes.shutdown().await;
+                        sessions.shutdown().await;
+                        idle.update(false);
+                        has_active = false;
+                        inbox.reset(true);
+                        drop(mdns.take());
+                        refresh_delay = 2;
+                        refresh_at = Some(tokio::time::Instant::now() + Duration::from_secs(refresh_delay));
+                        let mut st = status.lock().unwrap();
+                        st.connected = false;
+                        st.connected_since = None;
+                        st.last_error = None;
+                        st.status_text = format!("已唤醒，等待 Windows 连接 (端口 {port})");
+                        continue;
+                    }
+                    _ = crate::power::POWER_CHANGED.notified() => {
+                        idle.update(has_active);
+                        continue;
+                    }
+                    _ = async {
+                        if let Some(at) = refresh_at {
+                            tokio::time::sleep_until(at).await;
+                        } else {
+                            std::future::pending::<()>().await;
+                        }
+                    } => {
+                        let ips = detect_local_ipv4s();
+                        if mdns.is_none() {
+                            mdns = advertise();
+                        }
+                        // Some networks finish DHCP well after the wake event.
+                        // Retry at 6 and 14 seconds only if still offline.
+                        refresh_at = if refresh_delay < 8 && (ips[0] == "127.0.0.1" || mdns.is_none()) {
+                            refresh_delay *= 2;
+                            Some(tokio::time::Instant::now() + Duration::from_secs(refresh_delay))
+                        } else {
+                            None
+                        };
+                        let geometry = enumerate_displays();
+                        let mut st = status.lock().unwrap();
+                        st.local_ips = ips;
+                        if let Ok(geom) = geometry {
+                            st.mac_displays = geom.displays;
+                        }
+                        continue;
+                    }
                     done = sessions.join_next(), if !sessions.is_empty() => {
                         if let Some(Err(err)) = done {
                             status.lock().unwrap().disconnected(&format!("Session worker failed: {err}"));
@@ -734,6 +811,7 @@ impl ServiceController {
                 };
 
                 if has_active {
+                    idle.update(false);
                     sessions.shutdown().await;
                     has_active = false;
                     inbox.reset(true);
@@ -793,6 +871,7 @@ impl ServiceController {
                     drop(clip_sync);
                 });
                 has_active = true;
+                idle.update(true);
             }
 
             if let Ok(mut st) = status.lock() {
@@ -825,6 +904,16 @@ pub fn open_accessibility_settings() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retries_back_off_and_reset_after_pairing() {
+        let mut retry = RetryDelay::default();
+        for secs in [1, 2, 4, 8, 12, 12, 12] {
+            assert_eq!(retry.next().as_secs(), secs);
+        }
+        retry.connected();
+        assert_eq!(retry.next().as_secs(), 1);
+    }
 
     #[test]
     fn shutdown_releases_the_listener_before_rebind() {
@@ -877,6 +966,7 @@ mod tests {
             .block_on(mylink_net::connect_to_receiver(addr, &cfg.receiver_pin))
             .unwrap();
         let busy = TcpListener::bind("0.0.0.0:0").unwrap();
+        let pin = cfg.receiver_pin.clone();
         cfg.listen_port = busy.local_addr().unwrap().port();
         assert!(ctl.start(cfg).is_err());
         assert_eq!(ctl.snapshot().listen_port, Some(port));
@@ -887,6 +977,19 @@ mod tests {
                 .unwrap()
                 .unwrap();
             assert_eq!(msg, Pong { seq: 1 });
+            // Simulate the main-loop notification without actually sleeping the Mac.
+            crate::power::WAKE.notify_one();
+            let closed = tokio::time::timeout(std::time::Duration::from_secs(3), host.recv_msg())
+                .await
+                .expect("wake must retire the pre-sleep session");
+            assert!(closed.is_err());
+            let mut fresh = mylink_net::connect_to_receiver(addr, &pin).await.unwrap();
+            fresh.send_msg(&Ping { seq: 2 }).await.unwrap();
+            let msg = tokio::time::timeout(std::time::Duration::from_secs(2), fresh.recv_msg())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(msg, Pong { seq: 2 });
         });
         ctl.stop();
         assert!(!ctl.is_running());

@@ -545,7 +545,13 @@ async fn connect_inner(
 
 /// Advertises the macOS Receiver via mDNS (`_mylink._tcp.local.`).
 pub struct MdnsAdvertiser {
-    _daemon: ServiceDaemon,
+    daemon: ServiceDaemon,
+}
+
+impl Drop for MdnsAdvertiser {
+    fn drop(&mut self) {
+        let _ = self.daemon.shutdown();
+    }
 }
 
 impl MdnsAdvertiser {
@@ -573,7 +579,7 @@ impl MdnsAdvertiser {
         .enable_addr_auto();
         daemon.register(info)?;
         info!("mDNS advertising {instance} on TCP port {port}");
-        Ok(Self { _daemon: daemon })
+        Ok(Self { daemon })
     }
 }
 

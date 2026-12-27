@@ -2,6 +2,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod backend;
+#[cfg(target_os = "macos")]
+mod power;
 mod config;
 mod icon;
 #[cfg(windows)]
@@ -488,6 +490,8 @@ struct MyLinkDesktopApp {
     tray: Option<TrayState>,
     action_rx: mpsc::Receiver<TrayAction>,
     brand_icon: egui::TextureHandle,
+    #[cfg(target_os = "macos")]
+    _power: power::Monitor,
     page: TopPage,
     show_advanced: bool,
     applied_dark_mode: bool,
@@ -564,6 +568,8 @@ impl MyLinkDesktopApp {
         let brand_icon = icon::load_brand_texture(&cc.egui_ctx);
         let applied_dark_mode = cfg.dark_mode;
         let mut app = Self {
+            #[cfg(target_os = "macos")]
+            _power: power::Monitor::install(),
             #[cfg(target_os = "macos")]
             awaiting_permission: cfg.receiver_auto_start
                 && !mylink_input::macos::is_accessibility_trusted(),
